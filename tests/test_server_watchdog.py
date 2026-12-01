@@ -168,3 +168,10 @@ def test_without_psi_it_falls_back_to_the_plain_rule(sandbox, tmp_path):
     sandbox_pressure = {}
     sandbox.tick("28", pressure=sandbox_pressure)
     assert _restarts(sandbox.tick("28", pressure=sandbox_pressure)) == ["server.sh restart"]
+
+
+def test_nothing_listening_still_runs_the_health_check(sandbox, tmp_path):
+    (tmp_path / "bin" / "lsof").write_text("#!/usr/bin/env bash\nexit 1\n")
+    actions = sandbox.tick("7")
+    assert any(a.startswith("curl") for a in actions)
+    assert sandbox.failures() == 1
