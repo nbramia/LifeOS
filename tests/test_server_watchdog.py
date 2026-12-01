@@ -47,10 +47,7 @@ exit 0
 """
 
 CALM = {"cpu": 5.0, "io": 3.0, "memory": 0.0}
-
-
-def _uptime_s() -> float:
-    return float(Path("/proc/uptime").read_text().split()[0])
+HOST_UPTIME_S = 100_000  # a fake host clock, independent of the machine running the tests
 
 
 @pytest.fixture
@@ -70,6 +67,7 @@ def sandbox(tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text("")  # no Telegram token: alerts are never sent
     actions = tmp_path / "actions.log"
+    uptime_file = tmp_path / "uptime"
 
     class Sandbox:
         failures_file = state_dir / "server-watchdog-failures.count"
@@ -82,12 +80,14 @@ def sandbox(tmp_path):
                     f"some avg10={value:.2f} avg60={value:.2f} avg300={value:.2f} total=1\n"
                     "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
                 )
-            entered_us = int((_uptime_s() - started_s_ago) * 1_000_000)
+            uptime_file.write_text(f"{HOST_UPTIME_S}.00 1.00\n")
+            entered_us = (HOST_UPTIME_S - started_s_ago) * 1_000_000
             env = {
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "WATCHDOG_ACTIONS": str(actions),
                 "FAKE_CURL_RESULTS": curl_results,
-                "FAKE_ACTIVE_ENTER_MONOTONIC": str(max(entered_us, 1)),
+                "FAKE_ACTIVE_ENTER_MONOTONIC": str(entered_us),
+                "LIFEOS_WATCHDOG_UPTIME_FILE": str(uptime_file),
                 "ENV_FILE": str(env_file),
                 "LIFEOS_WATCHDOG_STATE_DIR": str(state_dir),
                 "LIFEOS_WATCHDOG_SERVER_SH": str(server_sh),

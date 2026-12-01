@@ -30,6 +30,7 @@ FAILURE_COUNT_FILE="$STATE_DIR/server-watchdog-failures.count"
 ENV_FILE="${ENV_FILE:-$PROJECT_DIR/.env}"
 SERVER_SH="${LIFEOS_WATCHDOG_SERVER_SH:-$SCRIPT_DIR/server.sh}"
 PRESSURE_DIR="${LIFEOS_WATCHDOG_PRESSURE_DIR:-/proc/pressure}"
+UPTIME_FILE="${LIFEOS_WATCHDOG_UPTIME_FILE:-/proc/uptime}"
 PROBE_TIMEOUT_S="${LIFEOS_WATCHDOG_PROBE_TIMEOUT_S:-10}"
 RETRY_DELAY_S="${LIFEOS_WATCHDOG_RETRY_DELAY_S:-20}"
 RETRY_TIMEOUT_S="${LIFEOS_WATCHDOG_RETRY_TIMEOUT_S:-30}"
@@ -137,7 +138,7 @@ api_uptime_s() {
     local entered now
     entered=$(systemctl show lifeos-api.service -p ActiveEnterTimestampMonotonic --value 2>/dev/null || true)
     [[ "$entered" =~ ^[0-9]+$ ]] && [ "$entered" -gt 0 ] || return 0
-    now=$(awk '{printf "%d", $1 * 1000000}' /proc/uptime 2>/dev/null || true)
+    now=$(awk '{printf "%d", $1 * 1000000}' "$UPTIME_FILE" 2>/dev/null || true)
     [[ "$now" =~ ^[0-9]+$ ]] || return 0
     echo $(( (now - entered) / 1000000 ))
 }
