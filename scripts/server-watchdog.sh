@@ -103,7 +103,8 @@ restart_server() {
 # clients, the agent worker's poller), which made this fire a destructive
 # restart every 5 minutes. Normal state: 1 listening PID. >1 means a genuine
 # duplicate server (e.g. a stray `uvicorn` bound alongside the systemd one).
-LISTENER_COUNT=$(lsof -ti :8000 -sTCP:LISTEN 2>/dev/null | sort -u | wc -l | tr -d ' ')
+# lsof exits 1 when nothing listens; that is a count of 0, not an error.
+LISTENER_COUNT=$({ lsof -ti :8000 -sTCP:LISTEN 2>/dev/null || true; } | sort -u | wc -l | tr -d ' ')
 
 if [ "$LISTENER_COUNT" -gt 1 ]; then
     log "DUPLICATE DETECTED: $LISTENER_COUNT processes listening on :8000 — restarting"
