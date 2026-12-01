@@ -346,3 +346,32 @@ def test_restart_worker_wrapper_starts_machine_evidence_watcher(tmp_path):
     assert any(line == "restart" for line in lines)
     assert any("wait-and-record" in line for line in lines)
     assert lines.index("mark") < lines.index("restart")
+
+
+def _stale_index_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    (repo / "f.txt").write_text("synthetic\n")
+    subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    index = repo / ".git" / "index"
+    os.utime(index, (1_000_000_000, 1_000_000_000))
+    later = time.time() + 5
+    os.utime(repo / "f.txt", (later, later))  # the file stat differs from its index entry
+    return repo
+
+
+def test_status_for_runtime_identity_never_rewrites_the_index(tmp_path):
+    from api.services.runtime_identity import _git_value
+
+    repo = _stale_index_repo(tmp_path)
+    index = repo / ".git" / "index"
+    _git_value(repo, "status", "--porcelain", "--untracked-files=all")
+    assert index.stat().st_mtime == 1_000_000_000
+
+    # Control: an ordinary status in the same state refreshes the index under
+    # .git/index.lock, which is what a killed status leaves behind.
+    subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], check=True, capture_output=True)
+    assert index.stat().st_mtime != 1_000_000_000

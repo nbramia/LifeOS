@@ -44,9 +44,12 @@ def _now() -> str:
 
 
 def _git_value(root: Path, *args: str) -> str | None:
+    # --no-optional-locks keeps `git status` from refreshing the index under
+    # .git/index.lock: a status cut short by the timeout below would leave that
+    # lock behind and block every later pull or commit in the checkout.
     try:
         result = subprocess.run(
-            ["git", "-C", str(root), *args],
+            ["git", "--no-optional-locks", "-C", str(root), *args],
             check=True,
             capture_output=True,
             text=True,

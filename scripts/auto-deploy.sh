@@ -531,10 +531,20 @@ if [ "$LOCAL" != "$REMOTE" ]; then
     CHANGED=$(git diff --name-only "$LOCAL" "$REMOTE")   # capture before the pull moves HEAD
 
     # --- Fast-forward pull -------------------------------------------------------
-    if ! git pull --ff-only --quiet origin main 2>>"$LOG_FILE"; then
-        log "ERROR: --ff-only pull failed (local main diverged from origin)"
-        notify_failure "🚨 *LifeOS Auto-Deploy*
+    if ! PULL_ERR=$(git pull --ff-only --quiet origin main 2>&1); then
+        printf '%s\n' "$PULL_ERR" >> "$LOG_FILE"
+        if git merge-base --is-ancestor "$LOCAL" "$REMOTE" 2>/dev/null; then
+            # Local main is behind, not diverged: the pull failed for another
+            # reason (a held .git/index.lock, a network error), so say which.
+            REASON=$(printf '%s\n' "$PULL_ERR" | grep -m1 -E '^(error|fatal):' || printf '%s\n' "$PULL_ERR" | head -1)
+            log "ERROR: fast-forward pull failed: $REASON"
+            notify_failure "🚨 *LifeOS Auto-Deploy*
+Fast-forward pull failed (local \`main\` is behind, not diverged): $REASON"
+        else
+            log "ERROR: --ff-only pull failed (local main diverged from origin)"
+            notify_failure "🚨 *LifeOS Auto-Deploy*
 Fast-forward pull failed — local \`main\` has diverged from origin. Manual fix needed."
+        fi
         exit 1
     fi
 
