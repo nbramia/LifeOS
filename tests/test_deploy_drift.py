@@ -1667,3 +1667,52 @@ def test_main_restarts_the_other_units_even_when_the_api_never_becomes_healthy(t
     assert "restart lifeos-mcp-http" in restarts
     assert "restart lifeos-agent-worker" in restarts
     assert "timed out after 1s" in (repo / "logs" / "auto-deploy.log").read_text()
+
+
+@pytest.mark.unit
+def test_a_pull_blocked_by_a_stale_index_lock_reports_the_lock_not_divergence(tmp_path: Path):
+    if not AUTO_DEPLOY.exists():
+        pytest.skip("scripts/auto-deploy.sh not present")
+    repo, state, venv = _current_api_repo(tmp_path)
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(tmp_path / "origin.git"), str(other)], check=True)
+    _git(other, "config", "user.email", "t@t.t")
+    _git(other, "config", "user.name", "t")
+    (other / "api" / "b.py").write_text("more code\n")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-qm", "advance main")
+    _git(other, "push", "-q", "origin", "HEAD:main")
+    (repo / ".git" / "index.lock").write_text("")  # left behind by a killed git process
+
+    result = _run_main(repo, state, venv)
+
+    log = (repo / "logs" / "auto-deploy.log").read_text()
+    assert result.returncode == 1
+    error_lines = [line for line in log.splitlines() if "ERROR:" in line]
+    assert error_lines, log
+    assert "index.lock" in error_lines[-1]
+    assert "diverged from origin" not in error_lines[-1]
+
+
+@pytest.mark.unit
+def test_a_truly_diverged_main_is_still_reported_as_diverged(tmp_path: Path):
+    if not AUTO_DEPLOY.exists():
+        pytest.skip("scripts/auto-deploy.sh not present")
+    repo, state, venv = _current_api_repo(tmp_path)
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(tmp_path / "origin.git"), str(other)], check=True)
+    _git(other, "config", "user.email", "t@t.t")
+    _git(other, "config", "user.name", "t")
+    (other / "api" / "b.py").write_text("remote code\n")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-qm", "remote commit")
+    _git(other, "push", "-q", "origin", "HEAD:main")
+    (repo / "api" / "c.py").write_text("local code\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "local-only commit")
+
+    result = _run_main(repo, state, venv)
+
+    log = (repo / "logs" / "auto-deploy.log").read_text()
+    assert result.returncode == 1
+    assert "diverged from origin" in [line for line in log.splitlines() if "ERROR:" in line][-1]
