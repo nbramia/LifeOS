@@ -521,3 +521,44 @@ class TestGpuLockPathResolution:
             pass
 
         assert target.exists(), "explicit absolute lock path was not used"
+
+
+class TestCachedGpuMemoryRelease:
+    """The allocator's cached blocks go back to the GPU after each encode."""
+
+    def _service(self, force_cpu: bool):
+        from api.services.embeddings import EmbeddingService
+
+        svc = EmbeddingService.__new__(EmbeddingService)
+        import threading
+
+        svc._model_lock = threading.Lock()
+        svc._force_cpu = force_cpu
+        svc._model = MagicMock()
+        svc._model.encode.return_value = [[0.0]]
+        svc._warn_if_truncated = lambda data: None
+        return svc
+
+    @patch("torch.cuda.empty_cache")
+    @patch("torch.cuda.is_initialized", return_value=True)
+    @patch("torch.cuda.is_available", return_value=True)
+    def test_gpu_encode_empties_cache(self, _avail, _init, empty_cache):
+        svc = self._service(force_cpu=False)
+        svc._encode_on_primary(["text"])
+        empty_cache.assert_called_once()
+
+    @patch("torch.cuda.empty_cache")
+    @patch("torch.cuda.is_initialized", return_value=True)
+    @patch("torch.cuda.is_available", return_value=True)
+    def test_failed_gpu_encode_still_empties_cache(self, _avail, _init, empty_cache):
+        svc = self._service(force_cpu=False)
+        svc._model.encode.side_effect = ValueError("bad input")
+        with pytest.raises(ValueError):
+            svc._encode_on_primary(["text"])
+        empty_cache.assert_called_once()
+
+    @patch("torch.cuda.empty_cache")
+    def test_cpu_encode_leaves_cuda_alone(self, empty_cache):
+        svc = self._service(force_cpu=True)
+        svc._encode_on_primary(["text"])
+        empty_cache.assert_not_called()

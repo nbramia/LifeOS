@@ -447,6 +447,27 @@ class EmbeddingService:
                 self._model = None
                 self._force_cpu = True
                 return self._encode(self.model, data, **kwargs)
+            finally:
+                self._release_cached_gpu_memory()
+
+    def _release_cached_gpu_memory(self) -> None:
+        """Return the allocator's cached GPU blocks to the device after an encode.
+
+        PyTorch keeps the activation memory of the largest batch it has seen
+        reserved for reuse. In the long-lived API process that reservation
+        sits on the shared iGPU between encodes, starving the local LLM and
+        other GPU clients, so it is handed back once the encode finishes. The
+        model weights stay loaded; the next encode allocates afresh.
+        """
+        if self._force_cpu:
+            return
+        try:
+            import torch
+
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+        except Exception as exc:  # pragma: no cover - best effort
+            logger.debug("Could not release cached GPU memory: %s", exc)
 
     def _move_to_cpu_and_encode(self, data, **kwargs):
         """Switch the whole process to CPU, then encode on it."""
