@@ -36,13 +36,12 @@ def vault_env(tmp_path, monkeypatch):
     from config.settings import settings
     monkeypatch.setattr(settings, "vault_path", vault, raising=False)
 
-    def add_interaction(source_id, person_id="p1"):
+    def add_interaction(source_id, person_id="p1", timestamp="2026-01-01T00:00:00+00:00"):
         conn = sqlite3.connect(db_path)
         conn.execute(
             "INSERT INTO interactions (id, person_id, timestamp, source_type, "
-            "title, source_id) VALUES (?, ?, '2026-01-01T00:00:00+00:00', "
-            "'vault', 'Note', ?)",
-            (f"i_{source_id}_{person_id}", person_id, source_id),
+            "title, source_id) VALUES (?, ?, ?, 'vault', 'Note', ?)",
+            (f"i_{source_id}_{person_id}", person_id, timestamp, source_id),
         )
         conn.commit()
         conn.close()
@@ -124,7 +123,8 @@ class TestClassification:
         (vault / "Work" / "Notes.md").write_text("one")
         (vault / "Personal" / "Notes.md").write_text("two")
         add(str(vault / "Notes.md"))
-        add(str(vault / "Work" / "Notes.md"))  # Personal/ left uncovered
+        # Personal/ left uncovered; Work/ dated another day, so no rename evidence
+        add(str(vault / "Work" / "Notes.md"), timestamp="2026-01-05T00:00:00+00:00")
 
         buckets = _classify_missing_vault_files()
 
@@ -256,6 +256,53 @@ class TestPeopleCoverage:
 
         assert buckets["duplicate"] == []
         assert len(buckets["ambiguous"]) == 1
+
+
+class TestRenamedNotes:
+    """
+    A new note saved as "Untitled.md" and then renamed leaves a stale row whose
+    name matches every other "Untitled.md" in the vault. The renamed note
+    already has the same person on the same day, so the stale row is a duplicate.
+    """
+
+    def test_same_person_same_day_elsewhere_is_a_duplicate(self, vault_env):
+        vault, add, _ = vault_env
+        (vault / "Work" / "Untitled.md").write_text("old archive")
+        (vault / "Personal" / "Untitled.md").write_text("old archive")
+        (vault / "Work" / "Draft to Pat.md").write_text("renamed")
+        add(str(vault / "Untitled.md"), timestamp="2026-03-04T20:23:37+00:00")
+        add(str(vault / "Work" / "Draft to Pat.md"), timestamp="2026-03-04T00:00:00+00:00")
+
+        buckets = _classify_missing_vault_files()
+
+        assert buckets["duplicate"] == [(str(vault / "Untitled.md"), None)]
+        assert buckets["ambiguous"] == []
+
+    def test_same_person_on_another_day_stays_ambiguous(self, vault_env):
+        vault, add, _ = vault_env
+        (vault / "Work" / "Untitled.md").write_text("old archive")
+        (vault / "Personal" / "Untitled.md").write_text("old archive")
+        (vault / "Work" / "Draft to Pat.md").write_text("other note")
+        add(str(vault / "Untitled.md"), timestamp="2026-03-04T20:23:37+00:00")
+        add(str(vault / "Work" / "Draft to Pat.md"), timestamp="2026-03-05T00:00:00+00:00")
+
+        buckets = _classify_missing_vault_files()
+
+        assert len(buckets["ambiguous"]) == 1
+        assert buckets["duplicate"] == []
+
+    def test_renamed_stale_row_is_deleted_without_review(self, vault_env):
+        vault, add, source_ids = vault_env
+        (vault / "Work" / "Untitled.md").write_text("old archive")
+        (vault / "Personal" / "Untitled.md").write_text("old archive")
+        (vault / "Work" / "Draft to Pat.md").write_text("renamed")
+        add(str(vault / "Untitled.md"), timestamp="2026-03-04T20:23:37+00:00")
+        add(str(vault / "Work" / "Draft to Pat.md"), timestamp="2026-03-04T00:00:00+00:00")
+
+        result = _check_missing_vault_files(dry_run=False, fix_threshold=100)
+
+        assert source_ids() == {str(vault / "Work" / "Draft to Pat.md")}
+        assert result["needs_review"] is False
 
 
 class TestThresholdGatesDeletionOnly:

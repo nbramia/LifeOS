@@ -462,6 +462,12 @@ def _classify_missing_vault_files() -> dict:
       gone      — no file with that name anywhere in the vault
       ambiguous — the name matches several files, so the move target is a
                   guess; left alone for a human
+
+    A note whose name matches several files is a *duplicate* instead when every
+    person it names already has an interaction on the same day at a file that
+    still exists. That is a renamed note (a new "Untitled.md" saved under its
+    real title): the name match is meaningless, and the renamed copy already
+    carries the history.
     """
     from api.services.interaction_store import get_interaction_db_path
     from api.services.meeting_source import COLLISION_SUFFIX
@@ -470,12 +476,14 @@ def _classify_missing_vault_files() -> dict:
     conn = sqlite3.connect(get_interaction_db_path(), timeout=60.0)
     try:
         people_by_path: dict[str, set] = {}
-        for source_id, person_id in conn.execute(
-            "SELECT source_id, person_id FROM interactions "
+        days_by_path: dict[str, set] = {}
+        for source_id, person_id, timestamp in conn.execute(
+            "SELECT source_id, person_id, timestamp FROM interactions "
             "WHERE source_type IN ('vault', 'meeting', 'granola') AND source_id IS NOT NULL "
             f"AND source_id NOT LIKE '%{COLLISION_SUFFIX}%'"
         ):
             people_by_path.setdefault(source_id, set()).add(person_id)
+            days_by_path.setdefault(source_id, set()).add((person_id, (timestamp or "")[:10]))
     finally:
         conn.close()
     known_paths = set(people_by_path)
@@ -499,6 +507,14 @@ def _classify_missing_vault_files() -> dict:
     for path in vault_root.rglob("*.md"):
         by_name.setdefault(path.name, []).append(str(path))
 
+    missing_set = set(missing)
+    present_person_days = set().union(
+        *(days for path, days in days_by_path.items() if path not in missing_set)
+    )
+
+    def renamed(stale_path: str) -> bool:
+        return days_by_path[stale_path] <= present_person_days
+
     def covered(stale_path: str, candidate: str) -> bool:
         return people_by_path[stale_path] <= people_by_path.get(candidate, set())
 
@@ -512,6 +528,8 @@ def _classify_missing_vault_files() -> dict:
                 # interactions with the same people — so whichever one it was,
                 # the history is already represented and this row is a
                 # duplicate either way. No guess required.
+                buckets["duplicate"].append((stale_path, None))
+            elif renamed(stale_path):
                 buckets["duplicate"].append((stale_path, None))
             else:
                 buckets["ambiguous"].append((stale_path, candidates))
