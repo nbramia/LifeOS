@@ -476,8 +476,8 @@ context-blind runs.
 
 ### Codex skills (`#codex` parity with `#claude`)
 
-The engine-agnostic LifeOS workflow skills (`/standup`, `/catchup`, `/stale`,
-`/sync-health`, `/remove-worktree`) can be installed for Codex. Codex
+The engine-agnostic LifeOS skills in `.claude/skills/` (such as `/sync-health`)
+can be installed for Codex. Codex
 discovers skills only from
 `~/.codex/skills/` (or `$CODEX_HOME/skills`) — there's no project-level skills
 dir — so this is a machine-local install, like the MCP block above:
@@ -489,9 +489,7 @@ dir — so this is a machine-local install, like the MCP block above:
 
 The script converts each skill from Claude Code's slash-command dialect
 (`$ARGUMENTS`, `` !`cmd` `` injection) into Codex's `SKILL.md` format. Re-run
-after editing the source skills under `.claude/skills/`. `/mine-for-ideas` and
-`/tune` are intentionally **not** ported — they drive Claude's subagent loop or
-the LifeOS orchestrator internals and have no Codex equivalent.
+after editing the source skills under `.claude/skills/`.
 
 ### Implementation lifecycle skills
 
