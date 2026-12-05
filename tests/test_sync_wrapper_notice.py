@@ -76,6 +76,7 @@ def wrapper(tmp_path):
                 "FAKE_CURL_LOG": str(self.curl_log),
                 "LIFEOS_WATCHDOG_CURL": str(curl),
                 "BOT_NOTICE_LOG": str(self.log),
+                "LIFEOS_SYNC_BOOT_SETTLE_SECONDS": "0",
             }
 
         def run(self, mode):
@@ -174,3 +175,31 @@ def test_wrapper_leaves_no_watchdog_sleep_behind(wrapper):
         and Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:2] == [b"21600"]
     ]
     assert leaked == []
+
+
+def test_fresh_boot_waits_to_settle_before_syncing(wrapper, tmp_path):
+    uptime = tmp_path / "uptime"
+    uptime.write_text("58.20 100.00\n")
+    env = {**wrapper.env("ok"), "LIFEOS_SYNC_BOOT_SETTLE_SECONDS": "60", "LIFEOS_UPTIME_FILE": str(uptime)}
+
+    started = time.monotonic()
+    result = subprocess.run(["bash", str(wrapper.script), "--execute"], env=env, timeout=30)
+
+    assert result.returncode == 0
+    assert time.monotonic() - started >= 1.5
+    log = (wrapper.script.parent.parent / "logs" / "crm-sync-error.log").read_text()
+    assert "waiting 2s for boot to settle" in log
+
+
+def test_settled_host_syncs_without_waiting(wrapper, tmp_path):
+    uptime = tmp_path / "uptime"
+    uptime.write_text("86400.00 100.00\n")
+    env = {**wrapper.env("ok"), "LIFEOS_SYNC_BOOT_SETTLE_SECONDS": "900", "LIFEOS_UPTIME_FILE": str(uptime)}
+
+    started = time.monotonic()
+    result = subprocess.run(["bash", str(wrapper.script), "--execute"], env=env, timeout=30)
+
+    assert result.returncode == 0
+    assert time.monotonic() - started < 5
+    log_path = wrapper.script.parent.parent / "logs" / "crm-sync-error.log"
+    assert not log_path.exists() or "boot to settle" not in log_path.read_text()

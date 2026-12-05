@@ -442,6 +442,17 @@ class Settings(BaseSettings):
                     "it only trims text that bypassed the chunker. A model with a "
                     "smaller limit of its own keeps it."
     )
+    embedding_sdma_wait_seconds: int = Field(
+        default=600,
+        ge=0,
+        alias="LIFEOS_EMBEDDING_SDMA_WAIT_SECONDS",
+        description="How long loading the embedding model waits for a free GPU "
+                    "SDMA queue when other processes hold every one the GPU "
+                    "reports. Each process with a GPU context holds one, and a "
+                    "context that finds none left can freeze an iGPU host. When "
+                    "the wait runs out the process embeds on the CPU. A search "
+                    "query never waits; it encodes on a CPU copy instead."
+    )
     embedding_gpu_lock_enabled: bool = Field(
         default=True,
         alias="LIFEOS_EMBEDDING_GPU_LOCK_ENABLED",
