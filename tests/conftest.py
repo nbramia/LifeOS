@@ -1687,3 +1687,17 @@ def browser(launch_browser):
 # A guard test for this delegation lives in
 # tests/test_fixture_scope_isolation.py, not here -- conftest.py is a plugin
 # module pytest never collects tests from.
+
+
+@pytest.fixture(autouse=True)
+def _no_host_sdma_reading(monkeypatch):
+    """Tests see no SDMA queue reading unless they set one.
+
+    The embedding service and the vault index job read the host GPU's queue
+    state from KFD sysfs. On a busy host that reading would make a test wait
+    for a queue or move to the CPU, so it reads as unknown here. Tests of the
+    reader import the function directly and pass it synthetic paths.
+    """
+    from api.services import gpu_memory
+
+    monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda *a, **k: None)

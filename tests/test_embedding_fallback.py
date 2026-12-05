@@ -562,3 +562,66 @@ class TestCachedGpuMemoryRelease:
         svc = self._service(force_cpu=True)
         svc._encode_on_primary(["text"])
         empty_cache.assert_not_called()
+
+
+class TestSdmaQueueWaitOnLoad:
+    """Loading waits for a free GPU SDMA queue, then falls back to the CPU."""
+
+    @patch("sentence_transformers.SentenceTransformer")
+    def test_no_free_queue_loads_on_cpu_after_the_wait(self, mock_st_class, monkeypatch):
+        from api.services import embeddings, gpu_memory
+        from config.settings import settings
+
+        monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: (6, 6))
+        monkeypatch.setattr(settings, "embedding_sdma_wait_seconds", 0)
+        mock_st_class.return_value = MagicMock()
+
+        svc = embeddings.EmbeddingService()
+        svc.model
+
+        assert svc.using_cpu_fallback
+        assert mock_st_class.call_args.kwargs.get("device") == "cpu"
+
+    @patch("sentence_transformers.SentenceTransformer")
+    def test_queue_freed_during_the_wait_loads_on_gpu(self, mock_st_class, monkeypatch):
+        from api.services import embeddings, gpu_memory
+        from config.settings import settings
+
+        readings = iter([(6, 6), (5, 6)])
+        monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: next(readings))
+        monkeypatch.setattr(settings, "embedding_sdma_wait_seconds", 60)
+        monkeypatch.setattr(embeddings.time, "sleep", lambda s: None)
+        mock_st_class.return_value = MagicMock()
+
+        svc = embeddings.EmbeddingService()
+        svc.model
+
+        assert not svc.using_cpu_fallback
+        assert "device" not in mock_st_class.call_args.kwargs
+
+    @patch("sentence_transformers.SentenceTransformer")
+    def test_free_queue_loads_on_gpu_without_waiting(self, mock_st_class, monkeypatch):
+        from api.services import embeddings, gpu_memory
+
+        monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: (2, 6))
+        monkeypatch.setattr(embeddings.time, "sleep", MagicMock(side_effect=AssertionError("waited")))
+        mock_st_class.return_value = MagicMock()
+
+        svc = embeddings.EmbeddingService()
+        svc.model
+
+        assert not svc.using_cpu_fallback
+
+    def test_query_with_no_free_queue_uses_the_cpu_copy_without_loading(self, monkeypatch):
+        from api.services import embeddings, gpu_memory
+
+        monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: (6, 6))
+        svc = embeddings.EmbeddingService()
+        cpu_encode = MagicMock(return_value=[0.0])
+        monkeypatch.setattr(svc, "_encode_query_on_cpu", cpu_encode)
+        monkeypatch.setattr(svc, "_load_model", MagicMock(side_effect=AssertionError("loaded")))
+
+        svc._encode_with_fallback("query text", query=True)
+
+        cpu_encode.assert_called_once()
+        assert not svc.using_cpu_fallback

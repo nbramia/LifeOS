@@ -57,6 +57,24 @@ if [ -n "${LIFEOS_SYNC_QUIT_PROCS:-}" ]; then
     done
 fi
 
+# --- Let a fresh boot settle ---------------------------------------------------
+# A timer with Persistent=true starts a missed nightly run the moment the host
+# boots, alongside every service warming up: the LLM loading its weights,
+# voice models loading onto the GPU, the API starting. The sync's embedding
+# phases then compete for GPU queues and memory with all of them. Wait until
+# the host has been up LIFEOS_SYNC_BOOT_SETTLE_SECONDS (default 900; 0 turns
+# it off). Reads /proc/uptime, so it is a no-op where that does not exist.
+BOOT_SETTLE="${LIFEOS_SYNC_BOOT_SETTLE_SECONDS:-900}"
+UPTIME_FILE="${LIFEOS_UPTIME_FILE:-/proc/uptime}"
+if [ "$BOOT_SETTLE" -gt 0 ] 2>/dev/null && [ -r "$UPTIME_FILE" ]; then
+    UPTIME_S=$(cut -d. -f1 "$UPTIME_FILE")
+    if [ -n "$UPTIME_S" ] && [ "$UPTIME_S" -lt "$BOOT_SETTLE" ]; then
+        WAIT_S=$(( BOOT_SETTLE - UPTIME_S ))
+        echo "$(date '+%Y-%m-%d %H:%M:%S') [WRAPPER] Host up ${UPTIME_S}s; waiting ${WAIT_S}s for boot to settle before syncing" >> "$LOG"
+        sleep "$WAIT_S"
+    fi
+fi
+
 # --- NVMe pre-flight check ---
 
 MAX_RETRIES=3

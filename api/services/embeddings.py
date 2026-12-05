@@ -86,6 +86,10 @@ MODEL_DIMENSIONS = {
 }
 
 
+# Seconds between SDMA queue readings while a model load waits for one.
+_SDMA_POLL_SECONDS = 15.0
+
+
 class EmbeddingService:
     """Service for generating text embeddings."""
 
@@ -136,6 +140,18 @@ class EmbeddingService:
         """Construct the SentenceTransformer (caller holds ``self._model_lock``)."""
         from sentence_transformers import SentenceTransformer
 
+        if not self._force_cpu and not self._wait_for_sdma_queue(settings.embedding_sdma_wait_seconds):
+            logger.warning(
+                "Embedding on the CPU for this process: other processes still hold "
+                f"every GPU SDMA queue after {settings.embedding_sdma_wait_seconds}s"
+            )
+            from api.services.service_health import record_degradation
+            record_degradation(
+                "embedding_gpu", "load", "cpu_fallback",
+                "no free GPU SDMA queue",
+            )
+            self._force_cpu = True
+
         try:
             import torch
             load_kwargs = dict(
@@ -181,6 +197,31 @@ class EmbeddingService:
             from api.services.service_health import mark_service_failed, Severity
             mark_service_failed("embedding_model", str(e), Severity.CRITICAL)
             raise
+
+    @staticmethod
+    def _sdma_queue_free() -> bool:
+        """Whether the GPU has an SDMA queue for one more process context.
+
+        A host without a reading (no AMD GPU, no KFD) counts as free.
+        """
+        from api.services.gpu_memory import get_sdma_queue_headroom
+
+        headroom = get_sdma_queue_headroom()
+        return headroom is None or headroom[0] < headroom[1]
+
+    def _wait_for_sdma_queue(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for a free SDMA queue; True once one is."""
+        deadline = time.monotonic() + timeout
+        logged = False
+        while not self._sdma_queue_free():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not logged:
+                logger.info("Every GPU SDMA queue is held; waiting before loading the embedding model")
+                logged = True
+            time.sleep(min(_SDMA_POLL_SECONDS, remaining))
+        return True
 
     def _apply_sequence_ceiling(self, model) -> None:
         """Cap the model's input length at ``settings.embedding_max_seq_length``.
@@ -562,6 +603,11 @@ class EmbeddingService:
             # Already on CPU: nothing to serialize across processes (the lock
             # only protects concurrent GPU access), so skip the flock.
             return self._encode_on_primary(data, **kwargs)
+
+        if query and self._model is None and not self._sdma_queue_free():
+            # Loading the GPU model now would wait for a queue; a query encodes
+            # on the CPU copy instead and leaves the GPU load to a later call.
+            return self._encode_query_on_cpu(data, **kwargs)
 
         lock_timeout = settings.embedding_query_gpu_lock_timeout_seconds if query else None
         with self._acquire_gpu_lock(lock_timeout) as outcome:
