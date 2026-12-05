@@ -957,10 +957,9 @@ class TestCronComputation:
         entry = ScheduleEntry(id="t", name="T", schedule_type="once", schedule_value=future)
         assert compute_next_trigger(entry) is not None
 
-    def test_once_past_trigger_that_already_fired(self):
+    def test_once_past_trigger(self):
         past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-        entry = ScheduleEntry(id="t", name="T", schedule_type="once", schedule_value=past,
-                              last_triggered_at=datetime.now(timezone.utc).isoformat())
+        entry = ScheduleEntry(id="t", name="T", schedule_type="once", schedule_value=past)
         assert compute_next_trigger(entry) is None
 
     def test_invalid_cron(self):
@@ -1670,36 +1669,6 @@ class TestMissedFire:
         assert store.get_due_reminders() == []
 
 
-    def test_missed_once_survives_an_index_rebuild_and_fires_once(self, store):
-        """A one-off due while the server was down is still due after the
-        startup rebuild from markdown, fires once, then never again."""
-        at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
-        entry = store.create(name="Synthetic resume", schedule_type="once", schedule_value=at,
-                             action="notify", message_type="static", message_content="x")
-        # The server is down past the fire time, then starts and rebuilds.
-        later = datetime.now(timezone.utc) + timedelta(hours=3)
-        with patch("api.services.scheduler_store.datetime") as fake_dt:
-            fake_dt.now.side_effect = lambda tz=None: later if tz else later.replace(tzinfo=None)
-            fake_dt.fromisoformat.side_effect = datetime.fromisoformat
-            store.rebuild_index()
-            assert [e.id for e in store.get_due_reminders()] == [entry.id]
-            store.mark_triggered(entry.id)
-            store.rebuild_index()
-            assert store.get_due_reminders() == []
-
-    def test_fired_once_gets_no_trigger_after_a_rebuild(self, store):
-        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-        entry = ScheduleEntry(id="synthetic", name="Done", schedule_type="once", schedule_value=past,
-                              last_triggered_at=datetime.now(timezone.utc).isoformat())
-        assert compute_next_trigger(entry) is None
-
-    def test_unfired_past_once_keeps_its_time(self, store):
-        past_dt = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
-        entry = ScheduleEntry(id="synthetic", name="Missed", schedule_type="once",
-                              schedule_value=past_dt.isoformat())
-        assert datetime.fromisoformat(compute_next_trigger(entry)) == past_dt
-
-
 class _Clock:
     """Settable stand-in for ``datetime`` in the scheduler store and the
     board helpers it uses for snooze checks, so a test can walk a schedule
@@ -1925,3 +1894,37 @@ class TestScheduleSnooze:
              patch.object(scheduler, "_fire_entry", side_effect=fake_fire):
             await scheduler._schedule_loop()
         assert len(fired) == 1
+
+
+class TestMissedOneOffAcrossRestart:
+    """A one-off that comes due while the server is down fires once after
+    the startup rebuild, then never again."""
+
+    def test_missed_once_is_due_after_a_rebuild_then_fires_once(self, store, clock, tmp_path):
+        at = _utc(2026, 3, 2, 10, 0)
+        entry = store.create(
+            name="Synthetic resume", schedule_type="once", schedule_value=at.isoformat(),
+            timezone="UTC", action="notify", message_type="static", message_content="x",
+        )
+        clock.now = _utc(2026, 3, 2, 14, 0)  # down through 10:00, back at 14:00
+
+        restarted = SchedulerStore(vault_path=tmp_path / "vault", index_path=store.index_path)
+        restarted.rebuild_index()
+        assert [e.id for e in restarted.get_due_reminders()] == [entry.id]
+
+        restarted.mark_triggered(entry.id)
+        restarted.rebuild_index()
+        clock.now = _utc(2026, 3, 2, 14, 5)
+        assert restarted.get_due_reminders() == []
+
+    def test_past_once_with_no_pending_cache_entry_is_not_due(self, store, clock, tmp_path):
+        at = _utc(2026, 3, 2, 10, 0)
+        entry = store.create(
+            name="Synthetic resume", schedule_type="once", schedule_value=at.isoformat(),
+            timezone="UTC", action="notify", message_type="static", message_content="x",
+        )
+        clock.now = _utc(2026, 3, 2, 14, 0)
+        store.index_path.unlink()
+
+        rebuilt = SchedulerStore(vault_path=tmp_path / "vault", index_path=store.index_path)
+        assert entry.id not in [e.id for e in rebuilt.get_due_reminders()]
