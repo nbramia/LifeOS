@@ -61,6 +61,14 @@ SYNC_LOCK_FILE="$HOME/.lifeos/sync.lock"
 DEPLOY_PENDING_FILE="$HOME/.lifeos/deploy-pending"
 # The services a deploy restarts when they are stale.
 DEPLOY_UNITS="lifeos-api lifeos-agent-worker lifeos-mcp-http"
+# A fetch that fails is retried after each of these pauses (seconds) within the
+# tick, since a WiFi or DNS blip usually clears in under a minute. A tick whose
+# retries all fail counts toward FETCH_FAILURE_FILE, and only the
+# FETCH_ALERT_AFTER-th failing tick in a row (about half an hour at the
+# 10-minute cadence) alerts. A successful fetch clears the count.
+FETCH_RETRY_DELAYS="${LIFEOS_AUTODEPLOY_FETCH_RETRY_DELAYS:-15 45}"
+FETCH_FAILURE_FILE="$HOME/.lifeos/autodeploy-fetch-failures"
+FETCH_ALERT_AFTER=3
 # Non-interactive git over SSH: fail fast instead of prompting for a passphrase.
 export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
 
@@ -352,6 +360,29 @@ deploy_pending_announce() {
         || log "ERROR: could not write $DEPLOY_PENDING_FILE — the vault index job will not stand aside"
 }
 
+# git fetch origin main, retried after each pause in FETCH_RETRY_DELAYS.
+fetch_origin_main() {
+    local delay
+    git fetch --quiet origin main 2>>"$LOG_FILE" && return 0
+    for delay in $FETCH_RETRY_DELAYS; do
+        log "git fetch failed; retrying in ${delay}s"
+        sleep "$delay"
+        git fetch --quiet origin main 2>>"$LOG_FILE" && return 0
+    done
+    return 1
+}
+
+# Count a tick whose fetch failed; print the number of failing ticks in a row.
+fetch_failure_record() {
+    local n
+    n=$(cat "$FETCH_FAILURE_FILE" 2>/dev/null)
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    n=$((n + 1))
+    mkdir -p "$(dirname "$FETCH_FAILURE_FILE")" 2>/dev/null
+    echo "$n" > "$FETCH_FAILURE_FILE"
+    echo "$n"
+}
+
 deploy_pending_clear() {
     rm -f "$DEPLOY_PENDING_FILE" 2>/dev/null || true
 }
@@ -517,11 +548,18 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 fi
 
 # --- Fetch and compare ----------------------------------------------------------
-if ! git fetch --quiet origin main 2>>"$LOG_FILE"; then
-    log "ERROR: git fetch failed"
-    notify_failure "🚨 *LifeOS Auto-Deploy*
-\`git fetch\` failed on the host — check network / SSH auth."
+if ! fetch_origin_main; then
+    FAILED_TICKS=$(fetch_failure_record)
+    log "ERROR: git fetch failed (${FAILED_TICKS} tick(s) in a row)"
+    if [ "$FAILED_TICKS" -eq "$FETCH_ALERT_AFTER" ]; then
+        notify_failure "🚨 *LifeOS Auto-Deploy*
+\`git fetch\` has failed on the host for ${FAILED_TICKS} runs in a row (about $((FAILED_TICKS * 10)) minutes) — check network / SSH auth. The last error is in logs/auto-deploy.log."
+    fi
     exit 1
+fi
+if [ -e "$FETCH_FAILURE_FILE" ]; then
+    log "git fetch working again after $(cat "$FETCH_FAILURE_FILE" 2>/dev/null) failing tick(s)"
+    rm -f "$FETCH_FAILURE_FILE"
 fi
 
 LOCAL=$(git rev-parse HEAD)
