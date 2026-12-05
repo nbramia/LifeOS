@@ -1894,3 +1894,37 @@ class TestScheduleSnooze:
              patch.object(scheduler, "_fire_entry", side_effect=fake_fire):
             await scheduler._schedule_loop()
         assert len(fired) == 1
+
+
+class TestMissedOneOffAcrossRestart:
+    """A one-off that comes due while the server is down fires once after
+    the startup rebuild, then never again."""
+
+    def test_missed_once_is_due_after_a_rebuild_then_fires_once(self, store, clock, tmp_path):
+        at = _utc(2026, 3, 2, 10, 0)
+        entry = store.create(
+            name="Synthetic resume", schedule_type="once", schedule_value=at.isoformat(),
+            timezone="UTC", action="notify", message_type="static", message_content="x",
+        )
+        clock.now = _utc(2026, 3, 2, 14, 0)  # down through 10:00, back at 14:00
+
+        restarted = SchedulerStore(vault_path=tmp_path / "vault", index_path=store.index_path)
+        restarted.rebuild_index()
+        assert [e.id for e in restarted.get_due_reminders()] == [entry.id]
+
+        restarted.mark_triggered(entry.id)
+        restarted.rebuild_index()
+        clock.now = _utc(2026, 3, 2, 14, 5)
+        assert restarted.get_due_reminders() == []
+
+    def test_past_once_with_no_pending_cache_entry_is_not_due(self, store, clock, tmp_path):
+        at = _utc(2026, 3, 2, 10, 0)
+        entry = store.create(
+            name="Synthetic resume", schedule_type="once", schedule_value=at.isoformat(),
+            timezone="UTC", action="notify", message_type="static", message_content="x",
+        )
+        clock.now = _utc(2026, 3, 2, 14, 0)
+        store.index_path.unlink()
+
+        rebuilt = SchedulerStore(vault_path=tmp_path / "vault", index_path=store.index_path)
+        assert entry.id not in [e.id for e in rebuilt.get_due_reminders()]

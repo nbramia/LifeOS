@@ -1205,8 +1205,20 @@ class SchedulerStore:
         entries: dict[str, ScheduleEntry] = {}
         for _start, _end, entry in _iter_entry_blocks(lines):
             had_endpoint_field = entry.endpoint_config is not None
-            self._merge_prior(entry, prior.get(entry.id))
+            prior_entry = prior.get(entry.id)
+            self._merge_prior(entry, prior_entry)
             entry.next_trigger_at = compute_next_trigger(entry) if entry.enabled else None
+            if (
+                entry.next_trigger_at is None
+                and entry.enabled
+                and entry.schedule_type == "once"
+                and prior_entry is not None
+                and prior_entry.next_trigger_at
+            ):
+                # A one-off that came due while the server was down has no
+                # future time to compute, but it was still pending. Keep its
+                # due time so the next tick fires it once (run-once catch-up).
+                entry.next_trigger_at = prior_entry.next_trigger_at
             entries[entry.id] = entry
             # One-time migration: a pre-existing endpoint schedule whose line
             # predates this field carries no endpoint field, so the cache
