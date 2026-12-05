@@ -957,9 +957,10 @@ class TestCronComputation:
         entry = ScheduleEntry(id="t", name="T", schedule_type="once", schedule_value=future)
         assert compute_next_trigger(entry) is not None
 
-    def test_once_past_trigger(self):
+    def test_once_past_trigger_that_already_fired(self):
         past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-        entry = ScheduleEntry(id="t", name="T", schedule_type="once", schedule_value=past)
+        entry = ScheduleEntry(id="t", name="T", schedule_type="once", schedule_value=past,
+                              last_triggered_at=datetime.now(timezone.utc).isoformat())
         assert compute_next_trigger(entry) is None
 
     def test_invalid_cron(self):
@@ -1667,6 +1668,36 @@ class TestMissedFire:
         assert datetime.fromisoformat(refreshed.next_trigger_at) > datetime.now(timezone.utc)
         # No duplicate catch-up: not due again (advanced + within cooldown).
         assert store.get_due_reminders() == []
+
+
+    def test_missed_once_survives_an_index_rebuild_and_fires_once(self, store):
+        """A one-off due while the server was down is still due after the
+        startup rebuild from markdown, fires once, then never again."""
+        at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+        entry = store.create(name="Synthetic resume", schedule_type="once", schedule_value=at,
+                             action="notify", message_type="static", message_content="x")
+        # The server is down past the fire time, then starts and rebuilds.
+        later = datetime.now(timezone.utc) + timedelta(hours=3)
+        with patch("api.services.scheduler_store.datetime") as fake_dt:
+            fake_dt.now.side_effect = lambda tz=None: later if tz else later.replace(tzinfo=None)
+            fake_dt.fromisoformat.side_effect = datetime.fromisoformat
+            store.rebuild_index()
+            assert [e.id for e in store.get_due_reminders()] == [entry.id]
+            store.mark_triggered(entry.id)
+            store.rebuild_index()
+            assert store.get_due_reminders() == []
+
+    def test_fired_once_gets_no_trigger_after_a_rebuild(self, store):
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        entry = ScheduleEntry(id="synthetic", name="Done", schedule_type="once", schedule_value=past,
+                              last_triggered_at=datetime.now(timezone.utc).isoformat())
+        assert compute_next_trigger(entry) is None
+
+    def test_unfired_past_once_keeps_its_time(self, store):
+        past_dt = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
+        entry = ScheduleEntry(id="synthetic", name="Missed", schedule_type="once",
+                              schedule_value=past_dt.isoformat())
+        assert datetime.fromisoformat(compute_next_trigger(entry)) == past_dt
 
 
 class _Clock:

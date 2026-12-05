@@ -244,6 +244,10 @@ def compute_next_trigger(entry: ScheduleEntry) -> Optional[str]:
     instead — and still does when the snooze ended while the server was
     down, following the run-once catch-up policy in `get_due_reminders`. A
     snooze never changes a ``manual`` schedule's (absent) next fire.
+
+    A ``once`` schedule whose time has passed without a fire keeps that past
+    time, so it stays due after the index is rebuilt from markdown (as it is
+    at every startup) and fires once on the next tick.
     """
     tz_name = entry.timezone or settings.timezone
     snooze_end = parse_snoozed_until(entry.snoozed_until)
@@ -255,7 +259,29 @@ def compute_next_trigger(entry: ScheduleEntry) -> Optional[str]:
         entry.schedule_type, entry.schedule_value, tz_name,
         count=1, label=entry.id, not_before=snooze_end,
     )
-    return triggers[0] if triggers else None
+    if triggers:
+        return triggers[0]
+    if entry.schedule_type == "once":
+        # A one-off whose time passed without firing (the server was down)
+        # keeps that past time, so the next tick fires it once under the
+        # run-once catch-up policy. One that already fired does not.
+        at_utc = _once_trigger_utc(entry.schedule_value, tz_name, label=entry.id)
+        if at_utc is not None and not _fired_since(entry.last_triggered_at, at_utc):
+            return at_utc.isoformat()
+    return None
+
+
+def _fired_since(last_triggered_at: Optional[str], at_utc: datetime) -> bool:
+    """Whether ``last_triggered_at`` is at or after ``at_utc``."""
+    if not last_triggered_at:
+        return False
+    try:
+        last = datetime.fromisoformat(last_triggered_at)
+    except (ValueError, TypeError):
+        return False
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return last >= at_utc
 
 
 def _format_cron_human(cron_expr: str, tz_name: str = "") -> str:
