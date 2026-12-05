@@ -1716,3 +1716,94 @@ def test_a_truly_diverged_main_is_still_reported_as_diverged(tmp_path: Path):
     log = (repo / "logs" / "auto-deploy.log").read_text()
     assert result.returncode == 1
     assert "diverged from origin" in [line for line in log.splitlines() if "ERROR:" in line][-1]
+
+
+def _run_main_capturing_alerts(repo: Path, state: Path, venv: Path, env_extra: dict | None = None):
+    """main() with notify_failure redefined to record each alert in state/alerts."""
+    env = dict(os.environ)
+    env["PATH"] = f"{_write_policy_stubs(state)}:{env['PATH']}"
+    env["LIFEOS_TEST_STATE"] = str(state)
+    env["LIFEOS_VENV"] = str(venv)
+    env["LIFEOS_AGENT_SESSIONS_DB"] = str(repo / "data" / "agent_sessions.db")
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    fake_home = repo / "home"
+    fake_home.mkdir(exist_ok=True)
+    env.update(env_extra or {})
+    env["HOME"] = str(fake_home)
+    call = (
+        'source scripts/auto-deploy.sh && '
+        'notify_failure() { printf "%s\\n" "$1" >> "$LIFEOS_TEST_STATE/alerts"; } && main'
+    )
+    return subprocess.run(["bash", "-c", call], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+
+
+def _alerts(state: Path) -> str:
+    path = state / "alerts"
+    return path.read_text() if path.exists() else ""
+
+
+@pytest.mark.unit
+def test_fetch_failure_alerts_only_on_the_third_failing_tick_in_a_row(tmp_path: Path):
+    repo, state, _ = _make_policy_repo(tmp_path)
+    venv = _venv_with_python(tmp_path)
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    env = {"LIFEOS_AUTODEPLOY_FETCH_RETRY_DELAYS": "0 0"}
+
+    for tick in (1, 2):
+        result = _run_main_capturing_alerts(repo, state, venv, env)
+        assert result.returncode == 1
+        assert _alerts(state) == "", f"tick {tick} alerted"
+    result = _run_main_capturing_alerts(repo, state, venv, env)
+    assert result.returncode == 1
+    assert "3 runs in a row" in _alerts(state)
+
+    _run_main_capturing_alerts(repo, state, venv, env)
+    assert _alerts(state).count("git fetch") == 1, "a lasting failure alerts once, not every tick"
+
+    log = (repo / "logs" / "auto-deploy.log").read_text()
+    assert log.count("retrying in 0s") == 8  # two retries on each of four ticks
+
+
+@pytest.mark.unit
+def test_fetch_success_clears_the_failure_count(tmp_path: Path):
+    repo, state, _ = _make_policy_repo(tmp_path)
+    venv = _venv_with_python(tmp_path)
+    origin_url = str(tmp_path / "origin.git")
+    env = {"LIFEOS_AUTODEPLOY_FETCH_RETRY_DELAYS": "0"}
+
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    _run_main_capturing_alerts(repo, state, venv, env)
+    _run_main_capturing_alerts(repo, state, venv, env)
+    failures = repo / "home" / ".lifeos" / "autodeploy-fetch-failures"
+    assert failures.read_text().strip() == "2"
+
+    _git(repo, "remote", "set-url", "origin", origin_url)
+    result = _run_main_capturing_alerts(repo, state, venv, env)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not failures.exists()
+    assert "git fetch working again after 2" in (repo / "logs" / "auto-deploy.log").read_text()
+
+    # The count starts over, so two more failures still do not alert.
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    _run_main_capturing_alerts(repo, state, venv, env)
+    _run_main_capturing_alerts(repo, state, venv, env)
+    assert _alerts(state) == ""
+
+
+@pytest.mark.unit
+def test_fetch_that_recovers_on_retry_neither_counts_nor_alerts(tmp_path: Path):
+    repo, state, _ = _make_policy_repo(tmp_path)
+    venv = _venv_with_python(tmp_path)
+    origin = str(tmp_path / "origin.git")
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    # The first retry pause puts the real remote back, as a DNS blip clearing would.
+    bindir = state / "bin"
+    bindir.mkdir(exist_ok=True)
+    _stub_bin(bindir, "sleep", f'git -C "{repo}" remote set-url origin "{origin}"\n')
+    env = {"LIFEOS_AUTODEPLOY_FETCH_RETRY_DELAYS": "15 45", "PATH": f"{bindir}:{os.environ['PATH']}"}
+
+    result = _run_main_capturing_alerts(repo, state, venv, env)
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert _alerts(state) == ""
+    assert not (repo / "home" / ".lifeos" / "autodeploy-fetch-failures").exists()
