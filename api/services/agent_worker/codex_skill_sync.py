@@ -33,11 +33,7 @@ import yaml
 # doubt, leave a skill Claude-only rather than hand Codex instructions that
 # reference primitives it doesn't have.
 PORTABLE_SKILLS = (
-    "standup",
-    "catchup",
-    "stale",
     "sync-health",
-    "remove-worktree",
 )
 
 _FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.DOTALL)

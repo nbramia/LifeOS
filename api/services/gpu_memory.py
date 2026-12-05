@@ -48,3 +48,49 @@ def get_available_system_ram_mb() -> int | None:
     except Exception:
         pass
     return None
+
+
+# KFD (the amdgpu compute driver) lists each process's hardware queues under
+# this directory; a queue whose ``type`` is 1 is an SDMA (copy) queue. Every
+# process that opens a GPU context holds one for its lifetime.
+KFD_PROC_DIR = Path("/sys/class/kfd/kfd/proc")
+KFD_TOPOLOGY_DIR = Path("/sys/class/kfd/kfd/topology/nodes")
+_KFD_SDMA_QUEUE_TYPE = "1"
+
+
+def get_sdma_queue_headroom(
+    proc_dir: Path = KFD_PROC_DIR, topology_dir: Path = KFD_TOPOLOGY_DIR
+) -> tuple[int, int] | None:
+    """Return (SDMA queues in use, SDMA queue capacity) for AMD GPUs, or None.
+
+    The capacity is the topology's engines times queues per engine, summed over
+    GPU nodes. When every queue is taken, the next process to open a GPU
+    context fails to get one, the condition that has frozen an iGPU host. A
+    host without KFD, or one whose readings are unreadable, returns None.
+    """
+    try:
+        capacity = 0
+        for node in topology_dir.iterdir():
+            props = {}
+            for line in (node / "properties").read_text().splitlines():
+                key, _, value = line.partition(" ")
+                props[key] = value
+            capacity += int(props.get("num_sdma_engines", 0)) * int(
+                props.get("num_sdma_queues_per_engine", 0)
+            )
+        if capacity <= 0:
+            return None
+        in_use = 0
+        for proc in proc_dir.iterdir():
+            queues = proc / "queues"
+            if not queues.is_dir():
+                continue
+            for queue in queues.iterdir():
+                try:
+                    if (queue / "type").read_text().strip() == _KFD_SDMA_QUEUE_TYPE:
+                        in_use += 1
+                except OSError:
+                    continue  # the process exited mid-scan
+        return in_use, capacity
+    except Exception:
+        return None

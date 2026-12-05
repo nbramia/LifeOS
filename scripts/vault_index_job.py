@@ -16,7 +16,7 @@ notes, so the lock is free for the deploy's next attempt.
 
 The run exits 0 without indexing when there is nothing to do, when the nightly
 vault reindex or a deploy restart holds its lock, when a deploy is waiting, or
-when the host lacks memory for embeddings. It never stops the LLM service to make room. A failure is left
+when the host lacks memory or free GPU SDMA queues for embeddings. It never stops the LLM service to make room. A failure is left
 in logs/vault-index.log and the unit's status, and the next tick tries again: it
 sends no alert and records no sync failure.
 
@@ -69,7 +69,9 @@ def _deploy_pending() -> bool:
 def _memory_shortfall() -> str | None:
     """Why the host cannot take embedding work now, or None if it can.
 
-    A host with no reading (no AMD GPU, no /proc) is not held back, since it
+    Embedding needs a GPU context, so the job stands aside when other
+    processes already hold every SDMA queue the GPU reports, as well as when
+    GPU memory or system RAM is short. A host with no reading (no AMD GPU, no /proc) is not held back, since it
     would otherwise never index.
     """
     from api.services.gpu_memory import (
@@ -77,7 +79,12 @@ def _memory_shortfall() -> str | None:
         EMBEDDING_RAM_THRESHOLD_MB,
         get_available_gpu_memory_mb,
         get_available_system_ram_mb,
+        get_sdma_queue_headroom,
     )
+
+    sdma = get_sdma_queue_headroom()
+    if sdma is not None and sdma[0] >= sdma[1]:
+        return f"{sdma[0]} of {sdma[1]} GPU SDMA queues held by other processes"
 
     gpu = get_available_gpu_memory_mb()
     if gpu is not None and gpu < EMBEDDING_MEMORY_THRESHOLD_MB:

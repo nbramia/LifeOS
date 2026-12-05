@@ -94,6 +94,7 @@ def job(tmp_path, vault, summary_queue, vector_store, stats_refresh, monkeypatch
     monkeypatch.setattr(vault_index_lock, "VAULT_INDEX_LOCK_PATH", tmp_path / "locks" / "vault_index.lock")
     monkeypatch.setattr(gpu_memory, "get_available_gpu_memory_mb", lambda: 60_000)
     monkeypatch.setattr(gpu_memory, "get_available_system_ram_mb", lambda: 60_000)
+    monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: (1, 6))
     yield vault_index_job
     # The job enters maintenance mode on the shared per-process registry.
     from api.services.service_health import exit_maintenance
@@ -671,6 +672,33 @@ class TestJobGates:
 
         assert job.run_job(dry_run=False)["reason"] == "insufficient_memory"
         vector_store.assert_not_called()
+
+    def test_every_sdma_queue_taken_stands_aside(self, job, vault, vector_store, caplog, monkeypatch):
+        from api.services import gpu_memory
+
+        _write_note(vault, "note.md", 1000)
+        monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: (6, 6))
+
+        with caplog.at_level(logging.INFO):
+            assert job.run_job(dry_run=False)["reason"] == "insufficient_memory"
+        vector_store.assert_not_called()
+        assert "6 of 6 GPU SDMA queues" in caplog.text
+
+    def test_free_sdma_queue_lets_the_job_run(self, job, vault, monkeypatch):
+        from api.services import gpu_memory
+
+        _write_note(vault, "note.md", 1000)
+        monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: (5, 6))
+
+        assert job.run_job(dry_run=False)["files_indexed"] == 1
+
+    def test_no_sdma_reading_does_not_hold_the_job_back(self, job, vault, monkeypatch):
+        from api.services import gpu_memory
+
+        _write_note(vault, "note.md", 1000)
+        monkeypatch.setattr(gpu_memory, "get_sdma_queue_headroom", lambda: None)
+
+        assert job.run_job(dry_run=False)["files_indexed"] == 1
 
     def test_no_gpu_reading_does_not_hold_the_job_back(self, job, vault, monkeypatch):
         from api.services import gpu_memory
