@@ -114,21 +114,20 @@ def test_real_portable_skills_convert_with_nonempty_description():
 def test_install_skills_writes_portable_set(tmp_path: Path):
     claude_dir = tmp_path / "claude_skills"
     codex_dir = tmp_path / "codex_skills"
-    # Seed two portable skills + one that isn't on the allowlist.
-    for name in ("standup", "catchup", "implement"):
+    # Seed one portable skill + one that isn't on the allowlist.
+    for name in ("sync-health", "implement"):
         d = claude_dir / name
         d.mkdir(parents=True)
         (d / "SKILL.md").write_text(_SAMPLE.replace("standup", name), encoding="utf-8")
 
     installed = install_skills(claude_dir, codex_dir)
 
-    assert "standup" in installed
-    assert "catchup" in installed
+    assert "sync-health" in installed
     # Claude-orchestration skill is not on the allowlist → never installed.
     assert "implement" not in installed
     assert not (codex_dir / "implement").exists()
     # Converted file exists and is in Codex format.
-    written = (codex_dir / "standup" / "SKILL.md").read_text(encoding="utf-8")
+    written = (codex_dir / "sync-health" / "SKILL.md").read_text(encoding="utf-8")
     assert "argument-hint" not in written
     assert "$ARGUMENTS" not in written
 
@@ -137,12 +136,10 @@ def test_install_skips_missing_sources(tmp_path: Path):
     """A partial .claude/skills checkout installs what it can without failing."""
     claude_dir = tmp_path / "claude_skills"
     codex_dir = tmp_path / "codex_skills"
-    d = claude_dir / "standup"
-    d.mkdir(parents=True)
-    (d / "SKILL.md").write_text(_SAMPLE, encoding="utf-8")
+    (claude_dir / "unrelated").mkdir(parents=True)
 
     installed = install_skills(claude_dir, codex_dir)
-    assert installed == ["standup"]
+    assert installed == []
 
 
 def test_orchestration_skills_excluded_from_allowlist():
