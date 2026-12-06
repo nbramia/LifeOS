@@ -268,6 +268,10 @@ dedupes overlapping restarts). Cron schedules then advance to their next future
 slot; a missed one-off fires once and disables. Windows missed during a longer
 outage are **not** replayed — at most one catch-up per schedule.
 
+After a start the first tick waits, up to five minutes, until the API answers
+its own health check and DNS resolves, so a catch-up at boot does not fire into
+a server that is not listening yet or a network that is not up.
+
 ## Migration
 
 Existing `~/.lifeos/reminders.json` entries migrate into `Scheduler/Inbox.md`
