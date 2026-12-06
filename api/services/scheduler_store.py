@@ -75,6 +75,10 @@ _STARTUP_READY_TIMEOUT_SECONDS = 300.0
 _READINESS_POLL_SECONDS = 5.0
 # A public name the notification path itself depends on.
 _READINESS_DNS_NAME = "api.telegram.org"
+# An endpoint call the API refuses (not listening yet, mid-restart) is retried
+# this long before the schedule reports it did not run.
+_ENDPOINT_CONNECT_RETRY_SECONDS = 120.0
+_ENDPOINT_CONNECT_RETRY_POLL_SECONDS = 5.0
 
 SCHEDULER_FOLDER = "LifeOS/Scheduler"
 INBOX_FILE = "Inbox.md"
@@ -1950,21 +1954,29 @@ class SchedulerScheduler:
             return "Schedules cannot call the approval routes."
         headers = {SCHEDULED_FIRE_HEADER: "1"}
 
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                url = f"http://localhost:{port}{endpoint}"
-                if method == "GET":
-                    resp = await client.get(url, params=params, headers=headers)
-                else:
-                    resp = await client.post(url, json=params, headers=headers)
+        url = f"http://localhost:{port}{endpoint}"
+        deadline = _time_mod.monotonic() + _ENDPOINT_CONNECT_RETRY_SECONDS
+        while True:
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    if method == "GET":
+                        resp = await client.get(url, params=params, headers=headers)
+                    else:
+                        resp = await client.post(url, json=params, headers=headers)
 
-                if resp.status_code != 200:
-                    return f"API call failed: {resp.status_code}"
+                    if resp.status_code != 200:
+                        return f"API call failed: {resp.status_code}"
 
-                data = resp.json()
-                return _format_endpoint_result(data)
-        except Exception as e:
-            return f"Error calling endpoint: {e}"
+                    data = resp.json()
+                    return _format_endpoint_result(data)
+            except httpx.ConnectError as e:
+                # The server refused or was not listening, so the request
+                # never reached it and trying again cannot repeat its effect.
+                if _time_mod.monotonic() >= deadline:
+                    return f"The scheduled call {method} {endpoint} did not run: the API was unreachable ({e})."
+                await asyncio.sleep(_ENDPOINT_CONNECT_RETRY_POLL_SECONDS)
+            except Exception as e:
+                return f"Error calling endpoint: {e}"
 
 
 def _format_endpoint_result(data) -> str:

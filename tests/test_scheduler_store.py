@@ -1990,3 +1990,66 @@ class TestFirstTickWaitsForHost:
         monkeypatch.setattr(mod, "_READINESS_POLL_SECONDS", 0)
         await scheduler._schedule_loop()
         assert events == ["ready=False", "ready=True", f"fire {entry.id}"]
+
+
+class TestEndpointConnectRetry:
+    """An endpoint call the API refuses is retried; one that reached it is not."""
+
+    async def test_refused_call_is_retried_until_the_api_answers(self, store, monkeypatch):
+        import httpx
+        import api.services.scheduler_store as mod
+
+        calls = []
+
+        class FakeClient:
+            def __init__(self, *a, **k): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def post(self, url, json=None, headers=None):
+                calls.append(url)
+                if len(calls) < 3:
+                    raise httpx.ConnectError("All connection attempts failed")
+                return httpx.Response(200, json={"scheduler_message": ""})
+
+        monkeypatch.setattr(mod.httpx, "AsyncClient", FakeClient)
+        monkeypatch.setattr(mod, "_ENDPOINT_CONNECT_RETRY_POLL_SECONDS", 0)
+        scheduler = SchedulerScheduler(store)
+        result = await scheduler._call_endpoint({"endpoint": "/api/home/eero/Synthetic/resume", "method": "POST", "params": {}})
+        assert result == ""
+        assert len(calls) == 3
+
+    async def test_lasting_refusal_says_the_call_did_not_run(self, store, monkeypatch):
+        import httpx
+        import api.services.scheduler_store as mod
+
+        class FakeClient:
+            def __init__(self, *a, **k): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def post(self, url, json=None, headers=None):
+                raise httpx.ConnectError("All connection attempts failed")
+
+        monkeypatch.setattr(mod.httpx, "AsyncClient", FakeClient)
+        monkeypatch.setattr(mod, "_ENDPOINT_CONNECT_RETRY_SECONDS", 0)
+        scheduler = SchedulerScheduler(store)
+        result = await scheduler._call_endpoint({"endpoint": "/api/home/eero/Synthetic/resume", "method": "POST", "params": {}})
+        assert "did not run" in result and "/api/home/eero/Synthetic/resume" in result
+
+    async def test_a_server_error_is_not_retried(self, store, monkeypatch):
+        import httpx
+        import api.services.scheduler_store as mod
+
+        calls = []
+
+        class FakeClient:
+            def __init__(self, *a, **k): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def post(self, url, json=None, headers=None):
+                calls.append(url)
+                return httpx.Response(502, json={})
+
+        monkeypatch.setattr(mod.httpx, "AsyncClient", FakeClient)
+        scheduler = SchedulerScheduler(store)
+        result = await scheduler._call_endpoint({"endpoint": "/x", "method": "POST", "params": {}})
+        assert result == "API call failed: 502" and len(calls) == 1
