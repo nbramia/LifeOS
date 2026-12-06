@@ -1928,3 +1928,65 @@ class TestMissedOneOffAcrossRestart:
 
         rebuilt = SchedulerStore(vault_path=tmp_path / "vault", index_path=store.index_path)
         assert entry.id not in [e.id for e in rebuilt.get_due_reminders()]
+
+
+class TestFirstTickWaitsForHost:
+    """The first tick waits until the API answers and DNS resolves, so a
+    catch-up at boot does not fire into a server that is not listening."""
+
+    async def test_waits_until_ready(self, store, monkeypatch):
+        import api.services.scheduler_store as mod
+
+        scheduler = SchedulerScheduler(store)
+        readings = iter([False, False, True])
+        checks = []
+
+        async def fake_ready():
+            checks.append(1)
+            return next(readings)
+
+        monkeypatch.setattr(scheduler, "_host_ready", fake_ready)
+        monkeypatch.setattr(mod, "_READINESS_POLL_SECONDS", 0)
+        await scheduler._wait_until_ready(60)
+        assert len(checks) == 3
+
+    async def test_runs_anyway_after_the_timeout(self, store, monkeypatch, caplog):
+        import api.services.scheduler_store as mod
+
+        scheduler = SchedulerScheduler(store)
+
+        async def never_ready():
+            return False
+
+        monkeypatch.setattr(scheduler, "_host_ready", never_ready)
+        monkeypatch.setattr(mod, "_READINESS_POLL_SECONDS", 0)
+        await scheduler._wait_until_ready(0)
+        assert "running the first tick anyway" in caplog.text
+
+    async def test_missed_one_off_fires_only_after_the_host_is_ready(self, store, monkeypatch, tmp_path):
+        import api.services.scheduler_store as mod
+
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        entry = store.create(name="Synthetic resume", schedule_type="cron", schedule_value="0 9 * * *",
+                             action="notify", message_type="static", message_content="x")
+        entry.next_trigger_at = past
+        scheduler = SchedulerScheduler(store)
+        events = []
+        readings = iter([False, True])
+
+        async def fake_ready():
+            ready = next(readings)
+            events.append(f"ready={ready}")
+            return ready
+
+        async def fake_fire(e, **kw):
+            events.append(f"fire {e.id}")
+            scheduler._stop_event.set()
+            store.mark_triggered(e.id)
+
+        monkeypatch.setattr(scheduler, "_host_ready", fake_ready)
+        monkeypatch.setattr(scheduler, "_fire_entry", fake_fire)
+        monkeypatch.setattr(scheduler, "_read_control_file", lambda: True)
+        monkeypatch.setattr(mod, "_READINESS_POLL_SECONDS", 0)
+        await scheduler._schedule_loop()
+        assert events == ["ready=False", "ready=True", f"fire {entry.id}"]

@@ -69,6 +69,13 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_INDEX_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "scheduler_index.json"
 
+# The scheduler's first tick waits up to this long for the API to answer its
+# own health check and for DNS to resolve (see SchedulerScheduler._wait_until_ready).
+_STARTUP_READY_TIMEOUT_SECONDS = 300.0
+_READINESS_POLL_SECONDS = 5.0
+# A public name the notification path itself depends on.
+_READINESS_DNS_NAME = "api.telegram.org"
+
 SCHEDULER_FOLDER = "LifeOS/Scheduler"
 INBOX_FILE = "Inbox.md"
 DASHBOARD_FILE = "Dashboard.md"
@@ -1535,8 +1542,52 @@ class SchedulerScheduler:
             logger.debug(f"Failed to read scheduler control file: {e}")
             return True
 
+    async def _host_ready(self) -> bool:
+        """Whether this API answers its own health check and DNS resolves.
+
+        An endpoint schedule calls this server over HTTP, and most actions
+        reach the internet, so a schedule fired before both are true fails
+        and, for a one-off, is not fired again.
+        """
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(f"http://localhost:{settings.port}/health")
+            if resp.status_code != 200:
+                return False
+            loop = asyncio.get_running_loop()
+            await loop.getaddrinfo(_READINESS_DNS_NAME, 443)
+            return True
+        except Exception:
+            return False
+
+    async def _wait_until_ready(self, timeout: float) -> None:
+        """Hold the first tick until the host can serve and reach the internet.
+
+        At boot the scheduler starts before the server listens and often
+        before the network is up, which is exactly when missed schedules
+        come due for their catch-up. After ``timeout`` it runs anyway.
+        """
+        deadline = _time_mod.monotonic() + timeout
+        waited = False
+        while not self._stop_event.is_set():
+            if await self._host_ready():
+                if waited:
+                    logger.info("Scheduler: host ready, running the first tick")
+                return
+            if _time_mod.monotonic() >= deadline:
+                logger.warning(
+                    f"Scheduler: host not ready after {timeout:.0f}s "
+                    "(no health answer or no DNS); running the first tick anyway"
+                )
+                return
+            if not waited:
+                logger.info("Scheduler: waiting for the API and the network before the first tick")
+                waited = True
+            await asyncio.sleep(_READINESS_POLL_SECONDS)
+
     async def _schedule_loop(self):
-        """Check for due schedules every 60 seconds."""
+        """Check for due schedules every 60 seconds, once the host is ready."""
+        await self._wait_until_ready(_STARTUP_READY_TIMEOUT_SECONDS)
         while not self._stop_event.is_set():
             try:
                 if self._read_control_file():
