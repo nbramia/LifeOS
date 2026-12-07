@@ -45,6 +45,8 @@ def _run(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
             'RETRY_DELAYS="0,0,0"',
             'LINUX_SERVER="test-server.example"',
             'EXPORT_DIR="/tmp/exports/"',
+            f'DELIVERY_PENDING="{tmp_path / "delivery-pending"}"',
+            'MODE="${MODE:-nightly}"',
             # Stub: records every call instead of hitting the network,
             # one call per line in the counter so tests can count calls.
             'send_telegram() { echo "$1" >> "${TELEGRAM_CALLS}"; echo "---" >> "${COUNTER}.telegram"; }',
@@ -142,3 +144,62 @@ def test_rsync_gate_does_not_alert_telegram_on_success(tmp_path: Path):
     assert result.returncode == 0
     assert "Rsync: OK" in result.stdout
     assert not (tmp_path / "telegram_calls").exists()
+
+
+@pytest.mark.unit
+def test_failed_delivery_leaves_the_pending_marker(tmp_path: Path):
+    text = AGENT_SCRIPT.read_text(encoding="utf-8")
+    gate = _rsync_gate_source(text).replace("run_rsync", "always_fail")
+    _run(tmp_path, gate)
+    assert (tmp_path / "delivery-pending").exists()
+
+
+@pytest.mark.unit
+def test_delivered_export_clears_the_pending_marker(tmp_path: Path):
+    (tmp_path / "delivery-pending").touch()
+    text = AGENT_SCRIPT.read_text(encoding="utf-8")
+    gate = _rsync_gate_source(text).replace("run_rsync", "true")
+    result = _run(tmp_path, gate)
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "delivery-pending").exists()
+
+
+@pytest.mark.unit
+def test_retry_mode_failure_does_not_alert_telegram(tmp_path: Path):
+    text = AGENT_SCRIPT.read_text(encoding="utf-8")
+    gate = _rsync_gate_source(text).replace("run_rsync", "always_fail")
+    _run(tmp_path, 'MODE=retry\n' + gate)
+    assert not (tmp_path / "telegram_calls").exists()
+    assert (tmp_path / "delivery-pending").exists()
+
+
+def _run_whole_script(tmp_path: Path, *args: str) -> subprocess.CompletedProcess:
+    """The real agent script with LIFEOS_DIR pointed at an empty checkout."""
+    checkout = tmp_path / "checkout"
+    (checkout / "data").mkdir(parents=True, exist_ok=True)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "LIFEOS_DIR": str(checkout),
+           "LIFEOS_LINUX_HOST": "test-server.example", "USER": "tester"}
+    return subprocess.run(["bash", str(AGENT_SCRIPT), *args], env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.unit
+def test_retry_with_nothing_pending_does_nothing(tmp_path: Path):
+    result = _run_whole_script(tmp_path, "--retry-delivery")
+    assert result.returncode == 0
+    assert result.stdout == ""
+    logs = tmp_path / "checkout" / "logs"
+    assert not logs.exists() or not any(logs.iterdir())
+    assert not (tmp_path / "checkout" / "data" / "apple-agent.lock").exists()
+
+
+@pytest.mark.unit
+def test_retry_skips_while_another_run_holds_the_lock(tmp_path: Path):
+    data = tmp_path / "checkout" / "data"
+    data.mkdir(parents=True)
+    (data / "apple-delivery-pending").touch()
+    (data / "apple-agent.lock").mkdir()
+    result = _run_whole_script(tmp_path, "--retry-delivery")
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert (data / "apple-agent.lock").exists(), "the other run's lock is left alone"

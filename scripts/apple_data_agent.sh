@@ -8,6 +8,11 @@
 #
 # Schedule (Mac Mini crontab):
 #   50 2 * * * /path/to/LifeOS/scripts/apple_data_agent.sh
+#   20 * * * * /path/to/LifeOS/scripts/apple_data_agent.sh --retry-delivery
+#
+# --retry-delivery skips the export and only re-sends the saved export and
+# triggers the import, and only when the last delivery failed (the marker
+# DELIVERY_PENDING exists). Otherwise it exits at once without logging.
 #
 # Prerequisites:
 #   - LifeOS.app has Full Disk Access (routes export through it)
@@ -26,7 +31,27 @@ LINUX_SERVER="${LIFEOS_LINUX_HOST:?Set LIFEOS_LINUX_HOST to your Linux server IP
 LINUX_USER="${LIFEOS_LINUX_USER:-$USER}"
 LINUX_LIFEOS="${LIFEOS_LINUX_DIR:-/home/${LINUX_USER}/Code/LifeOS}"
 LOG_DIR="${LIFEOS_DIR}/logs"
-LOG_FILE="${LOG_DIR}/apple_agent_$(date +%Y%m%d_%H%M%S).log"
+# Outside data/apple-imports/, so the rsync of that directory never ships it.
+DELIVERY_PENDING="${LIFEOS_DIR}/data/apple-delivery-pending"
+RUN_LOCK="${LIFEOS_DIR}/data/apple-agent.lock"
+
+MODE="nightly"
+if [[ "${1:-}" == "--retry-delivery" ]]; then
+    MODE="retry"
+    # A delivered day, or a run already in progress, leaves nothing to do.
+    if [[ ! -e "${DELIVERY_PENDING}" ]] || ! mkdir "${RUN_LOCK}" 2>/dev/null; then
+        exit 0
+    fi
+else
+    # The nightly run always proceeds; a lock left by a crashed run clears here.
+    rm -rf "${RUN_LOCK}"
+    mkdir -p "${RUN_LOCK}"
+fi
+trap 'rm -rf "${RUN_LOCK}"' EXIT
+
+LOG_SUFFIX=""
+[[ "${MODE}" == "retry" ]] && LOG_SUFFIX="_retry"
+LOG_FILE="${LOG_DIR}/apple_agent_$(date +%Y%m%d_%H%M%S)${LOG_SUFFIX}.log"
 
 mkdir -p "${LOG_DIR}"
 
@@ -122,7 +147,7 @@ if [[ ! -f "${PYTHON}" ]]; then
     exit 1
 fi
 
-log "=== Apple Data Agent starting ==="
+log "=== Apple Data Agent starting (${MODE}) ==="
 log "LifeOS dir: ${LIFEOS_DIR}"
 log "Linux server: ${LINUX_USER}@${LINUX_SERVER}"
 
@@ -146,6 +171,9 @@ log "Linux server: ${LINUX_USER}@${LINUX_SERVER}"
 # long as the staleness is reported, which the agent_sha recorded in the
 # manifest below does for the Linux side.
 # -------------------------------------------------------------------
+if [[ "${MODE}" == "retry" ]]; then
+    log "Retrying delivery of the saved export (the last delivery failed)"
+else
 log "Step 0: Self-updating agent checkout..."
 
 AGENT_SHA_BEFORE="$(cd "${LIFEOS_DIR}" && git rev-parse HEAD 2>/dev/null || echo "unknown")"
@@ -219,6 +247,8 @@ See ${LOG_FILE} for details."
     exit 1
 fi
 
+fi  # steps 0-2 run only in the nightly mode
+
 # -------------------------------------------------------------------
 # Step 3: Rsync exports to Linux server
 # -------------------------------------------------------------------
@@ -236,7 +266,8 @@ ensure_remote_dir() {
 }
 if ! retry_with_backoff "SSH mkdir" "${RETRY_DELAYS}" ensure_remote_dir; then
     log "ERROR: Cannot connect to Linux server at ${LINUX_SERVER} after retries"
-    log "Exports saved locally at ${EXPORT_DIR} — will retry next run"
+    log "Exports saved locally at ${EXPORT_DIR} — the hourly retry will send them"
+    touch "${DELIVERY_PENDING}"
     exit 1
 fi
 
@@ -248,10 +279,12 @@ run_rsync() {
 }
 if retry_with_backoff "Rsync" "${RETRY_DELAYS}" run_rsync; then
     log "Rsync: OK"
+    rm -f "${DELIVERY_PENDING}"
 else
     rc=$?
     log "Rsync: FAILED after retries (exports saved locally, exit ${rc})"
-    send_telegram "🚨 *LifeOS Apple Rsync Failed*
+    touch "${DELIVERY_PENDING}"
+    [[ "${MODE}" == "nightly" ]] && send_telegram "🚨 *LifeOS Apple Rsync Failed*
 Rsync to ${LINUX_SERVER} failed after retries (exit ${rc}).
 Exports saved locally at ${EXPORT_DIR} — will retry next run.
 See ${LOG_FILE} for details."
