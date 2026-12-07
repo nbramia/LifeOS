@@ -234,6 +234,24 @@ def compute_next_n_triggers(
     return []
 
 
+def _missed_while_down(entry: ScheduleEntry, prior: Optional[ScheduleEntry]) -> bool:
+    """Whether ``prior`` (the cached copy) holds a pending fire time that has
+    passed, for an unchanged schedule that is not snoozed."""
+    if prior is None or not prior.next_trigger_at:
+        return False
+    if (entry.schedule_type, entry.schedule_value) != (prior.schedule_type, prior.schedule_value):
+        return False
+    if is_entry_snoozed(entry):
+        return False
+    try:
+        due = datetime.fromisoformat(prior.next_trigger_at)
+    except (ValueError, TypeError):
+        return False
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    return due <= datetime.now(timezone.utc)
+
+
 def is_entry_snoozed(entry: ScheduleEntry, now: Optional[datetime] = None) -> bool:
     """True while the entry's ``snoozed_until`` is in the future. A past,
     missing, unparseable, or offset-less value is ignored."""
@@ -1219,16 +1237,11 @@ class SchedulerStore:
             prior_entry = prior.get(entry.id)
             self._merge_prior(entry, prior_entry)
             entry.next_trigger_at = compute_next_trigger(entry) if entry.enabled else None
-            if (
-                entry.next_trigger_at is None
-                and entry.enabled
-                and entry.schedule_type == "once"
-                and prior_entry is not None
-                and prior_entry.next_trigger_at
-            ):
-                # A one-off that came due while the server was down has no
-                # future time to compute, but it was still pending. Keep its
-                # due time so the next tick fires it once (run-once catch-up).
+            if entry.enabled and _missed_while_down(entry, prior_entry):
+                # A fire that came due while the server was down recomputes to
+                # the next future slot (a cron) or to nothing (a one-off), and
+                # the catch-up would be lost. Keep its due time so the next
+                # tick fires it once (run-once catch-up).
                 entry.next_trigger_at = prior_entry.next_trigger_at
             entries[entry.id] = entry
             # One-time migration: a pre-existing endpoint schedule whose line

@@ -2053,3 +2053,39 @@ class TestEndpointConnectRetry:
         scheduler = SchedulerScheduler(store)
         result = await scheduler._call_endpoint({"endpoint": "/x", "method": "POST", "params": {}})
         assert result == "API call failed: 502" and len(calls) == 1
+
+
+class TestMissedCronAcrossRestart:
+    """A cron slot missed while the server was down fires once after the
+    startup rebuild, then the schedule moves on to its next slot."""
+
+    def _weekly(self, store):
+        return store.create(
+            name="Synthetic weekly", schedule_type="cron", schedule_value="0 9 * * 6",
+            timezone="UTC", action="notify", message_type="static", message_content="x",
+        )
+
+    def test_missed_cron_slot_is_due_after_a_rebuild_then_advances(self, store, clock, tmp_path):
+        entry = self._weekly(store)  # clock: Mon 2026-03-02 08:00; next slot Sat 03-07 09:00
+        assert store.get(entry.id).next_trigger_at == _utc(2026, 3, 7, 9, 0).isoformat()
+        clock.now = _utc(2026, 3, 7, 10, 0)  # down through Saturday 09:00
+
+        restarted = SchedulerStore(vault_path=tmp_path / "vault", index_path=store.index_path)
+        restarted.rebuild_index()
+        assert [e.id for e in restarted.get_due_reminders()] == [entry.id]
+
+        restarted.mark_triggered(entry.id)
+        assert restarted.get(entry.id).next_trigger_at == _utc(2026, 3, 14, 9, 0).isoformat()
+        restarted.rebuild_index()
+        clock.now = _utc(2026, 3, 7, 10, 5)
+        assert restarted.get_due_reminders() == []
+
+    def test_edited_cron_does_not_fire_its_old_missed_slot(self, store, clock, tmp_path):
+        entry = self._weekly(store)
+        clock.now = _utc(2026, 3, 7, 10, 0)
+        text = store.inbox_path.read_text(encoding="utf-8").replace("0 9 * * 6", "0 9 * * 0")
+        store.inbox_path.write_text(text, encoding="utf-8")
+
+        restarted = SchedulerStore(vault_path=tmp_path / "vault", index_path=store.index_path)
+        restarted.rebuild_index()
+        assert entry.id not in [e.id for e in restarted.get_due_reminders()]
