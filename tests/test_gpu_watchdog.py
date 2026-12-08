@@ -266,3 +266,39 @@ def test_no_sdma_failure_sends_nothing(sandbox, tmp_path):
     result = sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, "kernel: nothing to see\n"))
     assert result.returncode == 0, result.stderr
     assert not [a for a in sandbox.actions() if a.startswith("curl")]
+
+
+HANG_LOG = (
+    "kernel: amdgpu 0000:c5:00.0: ring gfx_0.0.0 timeout, signaled seq=101, emitted seq=103\n"
+    "kernel: amdgpu 0000:c5:00.0:  Process Xwayland pid 3961 thread Xwayland:cs0 pid 3981\n"
+    "kernel: amdgpu 0000:c5:00.0: Starting gfx_0.0.0 ring reset\n"
+    "kernel: amdgpu 0000:c5:00.0: MES failed to respond to msg=RESET\n"
+    "kernel: amdgpu 0000:c5:00.0: GPU reset begin!. Source:  1\n"
+    "kernel: amdgpu 0000:c5:00.0: VRAM is lost due to GPU reset!\n"
+    "kernel: amdgpu 0000:c5:00.0: GPU reset begin!. Source:  3\n"
+)
+
+
+def test_gpu_hang_alerts_with_hung_process_resets_and_holders(sandbox, tmp_path):
+    result = sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, HANG_LOG))
+    assert result.returncode == 0, result.stderr
+    sent = sandbox.actions_file.read_text()
+    assert "LifeOS GPU Hang" in sent
+    assert '"ring gfx_0.0.0 timeout" (2 line(s))' in sent
+    assert "reset the GPU 2 time(s)" in sent
+    assert "VRAM was lost" in sent
+    assert "Process Xwayland pid 3961" in sent
+    assert "pid 3300: `llama-server -m synthetic.gguf`" in sent
+    assert "SDMA Queues Exhausted" not in sent
+
+
+def test_gpu_hang_alert_respects_its_cooldown(sandbox, tmp_path):
+    env = _sdma_env(sandbox, tmp_path, HANG_LOG)
+    sandbox.tick(10, extra_env=env)
+    sandbox.tick(10, extra_env=env)
+    assert sandbox.actions_file.read_text().count("LifeOS GPU Hang") == 1
+
+
+def test_quiet_kernel_log_sends_no_hang_alert(sandbox, tmp_path):
+    sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, "kernel: all fine\n"))
+    assert not sandbox.actions_file.exists() or "GPU Hang" not in sandbox.actions_file.read_text()
