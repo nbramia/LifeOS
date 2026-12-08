@@ -53,6 +53,9 @@ ENV_FILE="${ENV_FILE:-$PROJECT_DIR/.env}"
 # Overridable for testing (a stub `journalctl` on $PATH, or a plain command
 # name if journald isn't present).
 JOURNALCTL_CMD="${JOURNALCTL_CMD:-journalctl}"
+# KFD lists every process that holds a GPU compute context (one SDMA queue each).
+KFD_PROC_DIR="${LIFEOS_KFD_PROC_DIR:-/sys/class/kfd/kfd/proc}"
+PROC_ROOT="${LIFEOS_PROC_ROOT:-/proc}"
 
 THRESHOLD_PCT="${LIFEOS_VRAM_ALERT_PCT:-80}"
 COOLDOWN_MIN="${LIFEOS_VRAM_ALERT_COOLDOWN_MIN:-60}"
@@ -126,6 +129,33 @@ send_telegram() {
 # every tick. The timestamp is written *before* the query so a slow or
 # failed journalctl call can't cause the same window to be re-scanned (and
 # double-counted) on the next tick.
+# A process's command line, shortened, or "(exited)" once it is gone.
+process_command() {
+    local cmd
+    cmd=$(tr '\0' ' ' < "$PROC_ROOT/$1/cmdline" 2>/dev/null | sed 's/ *$//' | cut -c1-90)
+    cmd=${cmd//\`/}
+    echo "${cmd:-(exited)}"
+}
+
+# From kernel log lines on stdin, one line per process the driver refused a
+# queue ("process pid N DQM create queue ... failed").
+sdma_failed_processes() {
+    local pid
+    grep -oE 'process pid [0-9]+ DQM create queue' | grep -oE '[0-9]+' | sort -u | while read -r pid; do
+        echo "pid ${pid}: \`$(process_command "$pid")\`"
+    done
+}
+
+# One line per process holding a GPU compute context.
+gpu_context_holders() {
+    local dir pid
+    for dir in "$KFD_PROC_DIR"/*; do
+        [ -d "$dir" ] || continue
+        pid=$(basename "$dir")
+        echo "pid ${pid}: \`$(process_command "$pid")\`"
+    done
+}
+
 check_sdma_exhaustion() {
     local since_arg
     if [ -f "$SDMA_STAMP_FILE" ]; then
@@ -141,8 +171,9 @@ check_sdma_exhaustion() {
         return 0
     fi
 
-    local count
-    count=$("$JOURNALCTL_CMD" -k --since "$since_arg" 2>/dev/null | grep -c "$SDMA_PATTERN" || true)
+    local kernel_log count
+    kernel_log=$("$JOURNALCTL_CMD" -k --since "$since_arg" 2>/dev/null || true)
+    count=$(printf '%s\n' "$kernel_log" | grep -c "$SDMA_PATTERN" || true)
     [[ "$count" =~ ^[0-9]+$ ]] || count=0
 
     if [ "$count" -eq 0 ]; then
@@ -163,9 +194,11 @@ check_sdma_exhaustion() {
         fi
     fi
 
-    local msg
-    msg=$(printf '🔥 *LifeOS GPU SDMA Queues Exhausted*\n\n%d occurrence(s) of "%s" in the kernel log — the same signature that preceded the 2026-07-10 host freeze. VRAM may look healthy; this is a different failure mode (concurrent GPU embedders exhausting the 8 SDMA queues, not memory pressure). Check for overlapping GPU embed jobs (API server, agent worker, sync, ad-hoc scripts).' \
-        "$count" "$SDMA_PATTERN")
+    local msg failed holders
+    failed=$(printf '%s\n' "$kernel_log" | sdma_failed_processes)
+    holders=$(gpu_context_holders)
+    msg=$(printf '🔥 *LifeOS GPU SDMA Queues Exhausted*\n\n%d occurrence(s) of "%s" in the kernel log — the same signature that preceded the 2026-07-10 host freeze. VRAM may look healthy; this is a different failure mode (too many processes holding GPU contexts, one SDMA queue each), not memory pressure.\n\n*Refused a queue:*\n%s\n\n*Holding GPU contexts now:*\n%s' \
+        "$count" "$SDMA_PATTERN" "${failed:-(not named in the log)}" "${holders:-(none)}")
     if send_telegram "$msg"; then
         echo "$now" > "$SDMA_ALERT_STAMP_FILE"
     else
