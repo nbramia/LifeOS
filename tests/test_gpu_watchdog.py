@@ -215,3 +215,54 @@ def test_alert_still_fires_at_saturation(sandbox):
     result = sandbox.tick(85)  # above alert (80), below ceiling (90)
     assert result.returncode == 0
     assert any(a.startswith("curl ") for a in sandbox.actions())
+
+
+JOURNALCTL_SHIM = """#!/usr/bin/env bash
+cat "$FAKE_KERNEL_LOG"
+"""
+
+
+def _sdma_env(sandbox, tmp_path, kernel_log: str):
+    bin_dir = tmp_path / "bin"
+    shim = bin_dir / "journalctl"
+    shim.write_text(JOURNALCTL_SHIM)
+    shim.chmod(0o755)
+    log = tmp_path / "kernel.log"
+    log.write_text(kernel_log)
+    proc_root = tmp_path / "proc"
+    kfd = tmp_path / "kfd"
+    for pid, cmd in (("3101", "/opt/bench/crispasr --model synthetic"), ("3300", "llama-server -m synthetic.gguf")):
+        (proc_root / pid).mkdir(parents=True)
+        (proc_root / pid / "cmdline").write_bytes(cmd.replace(" ", "\0").encode() + b"\0")
+    for pid in ("3101", "3300"):
+        (kfd / pid).mkdir(parents=True)
+    return {
+        "FAKE_KERNEL_LOG": str(log),
+        "JOURNALCTL_CMD": str(shim),
+        "LIFEOS_PROC_ROOT": str(proc_root),
+        "LIFEOS_KFD_PROC_DIR": str(kfd),
+    }
+
+
+SDMA_LOG = (
+    "kernel: amdgpu 0000:c5:00.0: No more SDMA queue to allocate (8 total queues)\n"
+    "kernel: amdgpu: process pid 3101 DQM create queue type 1 failed. ret -12\n"
+    "kernel: amdgpu 0000:c5:00.0: No more SDMA queue to allocate (8 total queues)\n"
+    "kernel: amdgpu: process pid 3999 DQM create queue type 1 failed. ret -12\n"
+)
+
+
+def test_sdma_alert_names_refused_processes_and_current_holders(sandbox, tmp_path):
+    result = sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, SDMA_LOG))
+    assert result.returncode == 0, result.stderr
+    sent = sandbox.actions_file.read_text()
+    assert "2 occurrence(s)" in sent
+    assert "pid 3101: `/opt/bench/crispasr --model synthetic`" in sent
+    assert "pid 3999: `(exited)`" in sent
+    assert "pid 3300: `llama-server -m synthetic.gguf`" in sent
+
+
+def test_no_sdma_failure_sends_nothing(sandbox, tmp_path):
+    result = sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, "kernel: nothing to see\n"))
+    assert result.returncode == 0, result.stderr
+    assert not [a for a in sandbox.actions() if a.startswith("curl")]
