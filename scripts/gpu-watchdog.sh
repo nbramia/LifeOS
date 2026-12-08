@@ -48,6 +48,8 @@ STRIKE_FILE="$STATE_DIR/gpu-watchdog-strikes.count"
 RECLAIM_MARKER="$STATE_DIR/gpu-watchdog-reclaimed.marker"
 SDMA_STAMP_FILE="$STATE_DIR/gpu-watchdog-sdma.stamp"
 SDMA_ALERT_STAMP_FILE="$STATE_DIR/gpu-watchdog-sdma-alert.stamp"
+HANG_STAMP_FILE="$STATE_DIR/gpu-watchdog-hang.stamp"
+HANG_ALERT_STAMP_FILE="$STATE_DIR/gpu-watchdog-hang-alert.stamp"
 # Overridable for testing; defaults to the project .env in production.
 ENV_FILE="${ENV_FILE:-$PROJECT_DIR/.env}"
 # Overridable for testing (a stub `journalctl` on $PATH, or a plain command
@@ -60,6 +62,10 @@ PROC_ROOT="${LIFEOS_PROC_ROOT:-/proc}"
 THRESHOLD_PCT="${LIFEOS_VRAM_ALERT_PCT:-80}"
 COOLDOWN_MIN="${LIFEOS_VRAM_ALERT_COOLDOWN_MIN:-60}"
 SDMA_COOLDOWN_MIN="${LIFEOS_SDMA_ALERT_COOLDOWN_MIN:-$COOLDOWN_MIN}"
+HANG_COOLDOWN_MIN="${LIFEOS_GPU_HANG_ALERT_COOLDOWN_MIN:-$COOLDOWN_MIN}"
+# A GPU hang: a ring that stopped completing work, or the firmware scheduler
+# (MES) not answering, after which the driver resets the GPU.
+HANG_PATTERN='ring [A-Za-z0-9_.]+ timeout|MES failed to respond'
 SDMA_PATTERN="No more SDMA queue to allocate"
 
 # Active reclaim (added 2026-07-09 after issue #199 recurred): alerting alone
@@ -132,7 +138,7 @@ send_telegram() {
 # A process's command line, shortened, or "(exited)" once it is gone.
 process_command() {
     local cmd
-    cmd=$(tr '\0' ' ' < "$PROC_ROOT/$1/cmdline" 2>/dev/null | sed 's/ *$//' | cut -c1-90)
+    cmd=$(tr '\0\n' '  ' < "$PROC_ROOT/$1/cmdline" 2>/dev/null | tr -s ' ' | sed 's/ *$//' | cut -c1-90)
     cmd=${cmd//\`/}
     echo "${cmd:-(exited)}"
 }
@@ -154,6 +160,55 @@ gpu_context_holders() {
         pid=$(basename "$dir")
         echo "pid ${pid}: \`$(process_command "$pid")\`"
     done
+}
+
+# Scan the kernel log for GPU hangs since the previous tick and alert once per
+# cooldown, naming the process whose job hung and every GPU context holder.
+# Same timestamp approach as check_sdma_exhaustion, with its own stamps so
+# neither alert suppresses the other.
+check_gpu_hang() {
+    local since_arg
+    if [ -f "$HANG_STAMP_FILE" ]; then
+        since_arg=$(date -d "@$(cat "$HANG_STAMP_FILE")" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "10 minutes ago")
+    else
+        since_arg="10 minutes ago"
+    fi
+    date +%s > "$HANG_STAMP_FILE"
+
+    command -v "$JOURNALCTL_CMD" > /dev/null 2>&1 || return 0
+
+    local kernel_log hang_lines count
+    kernel_log=$("$JOURNALCTL_CMD" -k --since "$since_arg" 2>/dev/null || true)
+    hang_lines=$(printf '%s\n' "$kernel_log" | grep -E "$HANG_PATTERN" || true)
+    [ -n "$hang_lines" ] || return 0
+    count=$(printf '%s\n' "$hang_lines" | wc -l)
+    log "GPU hang detected: ${count} line(s) matching '${HANG_PATTERN}' since ${since_arg}"
+
+    local now last
+    now=$(date +%s)
+    if [ -f "$HANG_ALERT_STAMP_FILE" ]; then
+        last=$(cat "$HANG_ALERT_STAMP_FILE")
+        if [[ "$last" =~ ^[0-9]+$ ]] && (( now - last < HANG_COOLDOWN_MIN * 60 )); then
+            log "GPU hang alert suppressed (cooldown)"
+            return 0
+        fi
+    fi
+
+    local first resets lost processes holders msg
+    first=$(printf '%s\n' "$hang_lines" | head -1 | grep -oE "$HANG_PATTERN" | head -1)
+    resets=$(printf '%s\n' "$kernel_log" | grep -c "GPU reset begin" || true)
+    lost=""
+    grep -q "VRAM is lost" <<< "$kernel_log" && lost=" VRAM was lost, so the desktop and GPU apps may have crashed."
+    # The driver names the hung job's process on the line after a ring timeout.
+    processes=$(printf '%s\n' "$kernel_log" | grep -oE 'Process [^ ]+ pid [0-9]+' | sort -u | head -5)
+    holders=$(gpu_context_holders)
+    msg=$(printf '🧊 *LifeOS GPU Hang*\n\nThe kernel log shows "%s" (%d line(s)), and the driver reset the GPU %d time(s).%s\n\n*Hung job:*\n%s\n\n*Holding GPU contexts now:*\n%s' \
+        "$first" "$count" "${resets:-0}" "$lost" "${processes:-(not named)}" "${holders:-(none)}")
+    if send_telegram "$msg"; then
+        echo "$now" > "$HANG_ALERT_STAMP_FILE"
+    else
+        log "Telegram POST failed for GPU hang alert; will retry on next tick"
+    fi
 }
 
 check_sdma_exhaustion() {
@@ -210,6 +265,7 @@ check_sdma_exhaustion() {
 # has several early exits) — this failure mode can occur regardless of VRAM
 # level.
 check_sdma_exhaustion
+check_gpu_hang
 
 # Locate the first AMDGPU card sysfs node that exposes VRAM stats. Multi-GPU
 # systems are not in scope — this picks the first card with sysfs stats.
