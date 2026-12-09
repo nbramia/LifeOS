@@ -173,14 +173,20 @@ check_gpu_hang() {
     else
         since_arg="10 minutes ago"
     fi
-    date +%s > "$HANG_STAMP_FILE"
+    # The stamp advances only once this window is dealt with, so a failed
+    # send rescans the same window on the next tick.
+    local tick_start
+    tick_start=$(date +%s)
 
     command -v "$JOURNALCTL_CMD" > /dev/null 2>&1 || return 0
 
     local kernel_log hang_lines count
     kernel_log=$("$JOURNALCTL_CMD" -k --since "$since_arg" 2>/dev/null || true)
     hang_lines=$(printf '%s\n' "$kernel_log" | grep -E "$HANG_PATTERN" || true)
-    [ -n "$hang_lines" ] || return 0
+    if [ -z "$hang_lines" ]; then
+        echo "$tick_start" > "$HANG_STAMP_FILE"
+        return 0
+    fi
     count=$(printf '%s\n' "$hang_lines" | wc -l)
     log "GPU hang detected: ${count} line(s) matching '${HANG_PATTERN}' since ${since_arg}"
 
@@ -190,6 +196,7 @@ check_gpu_hang() {
         last=$(cat "$HANG_ALERT_STAMP_FILE")
         if [[ "$last" =~ ^[0-9]+$ ]] && (( now - last < HANG_COOLDOWN_MIN * 60 )); then
             log "GPU hang alert suppressed (cooldown)"
+            echo "$tick_start" > "$HANG_STAMP_FILE"
             return 0
         fi
     fi
@@ -199,13 +206,19 @@ check_gpu_hang() {
     resets=$(printf '%s\n' "$kernel_log" | grep -c "GPU reset begin" || true)
     lost=""
     grep -q "VRAM is lost" <<< "$kernel_log" && lost=" VRAM was lost, so the desktop and GPU apps may have crashed."
-    # The driver names the hung job's process on the line after a ring timeout.
-    processes=$(printf '%s\n' "$kernel_log" | grep -oE 'Process [^ ]+ pid [0-9]+' | sort -u | head -5)
+    # A ring timeout names the hung job's process on the next line. An MES
+    # hang names none, only the processes the driver failed to suspend.
+    processes=$(printf '%s\n' "$kernel_log" | grep -oE 'Process [^ ]+ pid [0-9]+' | sort -u | head -5 || true)
+    local pid
+    for pid in $(printf '%s\n' "$kernel_log" | grep -oE 'Failed to suspend process pid [0-9]+' | grep -oE '[0-9]+$' | sort -u | head -5 || true); do
+        processes+="${processes:+$'\n'}pid ${pid}: \`$(process_command "$pid")\`"
+    done
     holders=$(gpu_context_holders)
-    msg=$(printf '🧊 *LifeOS GPU Hang*\n\nThe kernel log shows "%s" (%d line(s)), and the driver reset the GPU %d time(s).%s\n\n*Hung job:*\n%s\n\n*Holding GPU contexts now:*\n%s' \
+    msg=$(printf '🧊 *LifeOS GPU Hang*\n\nThe kernel log shows "%s" (%d line(s)), and the driver reset the GPU %d time(s).%s\n\n*Hung or stuck processes:*\n%s\n\n*Holding GPU contexts now:*\n%s' \
         "$first" "$count" "${resets:-0}" "$lost" "${processes:-(not named)}" "${holders:-(none)}")
     if send_telegram "$msg"; then
         echo "$now" > "$HANG_ALERT_STAMP_FILE"
+        echo "$tick_start" > "$HANG_STAMP_FILE"
     else
         log "Telegram POST failed for GPU hang alert; will retry on next tick"
     fi
