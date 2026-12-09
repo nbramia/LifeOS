@@ -66,8 +66,11 @@ STATE_APPROVED = "approved"
 STATE_DENIED = "denied"
 STATE_EXPIRED = "expired"
 
-OUTCOME_APPROVED = "Approved."
-OUTCOME_DENIED = "Denied."
+OUTCOME_APPROVED = "Approved. Not done yet: Chief of Staff does it next and confirms in a second message."
+OUTCOME_DENIED = "Denied. Nothing will be done."
+REQUEST_HEADER = "\u23f3 NOT DONE YET: waiting for your tap"
+REQUEST_FOOTER = ("Nothing has happened. Tap Approve to let Chief of Staff do this, or Deny to drop it. "
+                  "Once it's done, a second message confirms it.")
 OUTCOME_EXPIRED = "This request expired; nothing was approved."
 OUTCOME_ALREADY_DECIDED = "This request was already decided; nothing changed."
 OUTCOME_LOST = "This request was lost; ask again."
@@ -189,10 +192,11 @@ def request_text(summary: str, source: Optional[str], request_hash: str, expires
     """The Telegram message: the exact summary the buttons decide, where the
     request came from, and what identifies it. Every summary line carries a
     quote marker, so text inside the summary cannot pass for the `From`,
-    `Request` or `Expires` lines that follow it."""
-    lines = ["Chief of Staff asks:", ""]
+    `Request` or `Expires` lines that follow it. It opens and closes by saying
+    nothing has happened yet, so a request is never read as a done notice."""
+    lines = [REQUEST_HEADER, "", "Chief of Staff wants to:", ""]
     lines += [f"{SUMMARY_QUOTE}{line}" for line in summary.split("\n")]
-    lines.append("")
+    lines += ["", REQUEST_FOOTER, ""]
     if source:
         lines.append(f"From: {source}")
     lines.append(f"Request: {request_hash[:12]}")
