@@ -122,7 +122,8 @@ def test_open_sends_one_message_with_buttons_and_returns_a_token(local, sent):
     assert result["expires_at"] == datetime.fromtimestamp(T0 + 600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     assert len(sent) == 1
     text, buttons = sent[0]
-    assert text.startswith("Chief of Staff asks:\n\n" + ea.SUMMARY_QUOTE + SUMMARY + "\n")
+    assert text.startswith(ea.REQUEST_HEADER + "\n\nChief of Staff wants to:\n\n" + ea.SUMMARY_QUOTE + SUMMARY + "\n")
+    assert ea.REQUEST_FOOTER in text and "Nothing has happened" in text
     assert f"From: {SOURCE}" in text
     assert f"Request: {HASH[:12]}" in text
     assert "Expires: " in text

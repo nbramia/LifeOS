@@ -1262,7 +1262,7 @@ Open a request and send it to the operator.
 - `ttl_seconds` (optional): integer 60–86400, default 10800 (3 hours).
 - `source` (optional): 1–120 characters on one line, where the request came from; control characters are removed.
 
-The primary bot sends the operator chat `Chief of Staff asks:`, the summary verbatim with each line marked as quoted (so summary text cannot pass for the lines after it), `From: <source>` when given, the first 12 characters of `request_hash`, and the expiry time in `LIFEOS_TIMEZONE`, with **Approve** and **Deny** buttons.
+The primary bot sends the operator chat a request that opens with "⏳ NOT DONE YET: waiting for your tap" and "Chief of Staff wants to:", then the summary verbatim with each line marked as quoted (so summary text cannot pass for the lines after it), `From: <source>` when given, the first 12 characters of `request_hash`, and the expiry time in `LIFEOS_TIMEZONE`, with **Approve** and **Deny** buttons. After the summary it says that nothing has happened, what each button does, and that a second message confirms the action once it is done (the caller sends that one), so the request is never read as a done notice. A press edits the message to "Approved. Not done yet: Chief of Staff does it next and confirms in a second message." or "Denied. Nothing will be done."
 
 **Response:** `{"token": "<16 hex>", "expires_at": "<ISO-8601 UTC>"}`
 
@@ -1278,7 +1278,7 @@ The primary bot sends the operator chat `Chief of Staff asks:`, the summary verb
 
 **Persistence.** Requests are kept in `data/external_approvals.db` (next to the other LifeOS stores) and survive an API restart; expiry comes from the stored times, so a restart neither extends nor resets it. Requests more than 7 days past expiry are deleted when a new one is opened. Summaries and sources are stored and shown to the operator, never logged; each open, decision, expiry and refusal is logged with its token, hash and outcome.
 
-**What a local process can still do.** Any process on the host can open a prompt headed "Chief of Staff asks:" with a summary and source of its choosing, so the operator reads the summary, source and hash prefix before approving. It cannot approve a request (only the operator's press does), read another request's result without its 64-bit token, or affect a request bound to a different `request_hash`.
+**What a local process can still do.** Any process on the host can open a prompt headed "NOT DONE YET" and "Chief of Staff wants to:" with a summary and source of its choosing, so the operator reads the summary, source and hash prefix before approving. It cannot approve a request (only the operator's press does), read another request's result without its 64-bit token, or affect a request bound to a different `request_hash`.
 
 ---
 
