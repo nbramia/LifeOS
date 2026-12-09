@@ -45,6 +45,7 @@ exit "${FAKE_SUDO_RC:-0}"
 """
 
 CURL_SHIM = """#!/usr/bin/env bash
+[ -n "${FAKE_CURL_FAIL:-}" ] && exit 22
 echo "curl $*" >> "$WATCHDOG_ACTIONS"
 exit 0
 """
@@ -302,3 +303,27 @@ def test_gpu_hang_alert_respects_its_cooldown(sandbox, tmp_path):
 def test_quiet_kernel_log_sends_no_hang_alert(sandbox, tmp_path):
     sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, "kernel: all fine\n"))
     assert not sandbox.actions_file.exists() or "GPU Hang" not in sandbox.actions_file.read_text()
+
+
+MES_ONLY_LOG = (
+    "kernel: amdgpu 0000:c5:00.0: MES failed to respond to msg=REMOVE_QUEUE\n"
+    "kernel: amdgpu 0000:c5:00.0: GPU reset begin!. Source:  3\n"
+    "kernel: amdgpu: Failed to suspend process pid 3101\n"
+    "kernel: amdgpu 0000:c5:00.0: VRAM is lost due to GPU reset!\n"
+)
+
+
+def test_mes_hang_without_named_job_still_alerts_and_names_stuck_processes(sandbox, tmp_path):
+    result = sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, MES_ONLY_LOG))
+    assert result.returncode == 0, result.stderr
+    sent = sandbox.actions_file.read_text()
+    assert '"MES failed to respond" (1 line(s))' in sent
+    assert "pid 3101: `/opt/bench/crispasr --model synthetic`" in sent
+    assert "VRAM was lost" in sent
+
+
+def test_failed_hang_send_retries_on_next_tick(sandbox, tmp_path):
+    env = _sdma_env(sandbox, tmp_path, MES_ONLY_LOG)
+    sandbox.tick(10, extra_env={**env, "FAKE_CURL_FAIL": "1"})
+    sandbox.tick(10, extra_env=env)
+    assert sandbox.actions_file.read_text().count("LifeOS GPU Hang") == 1
