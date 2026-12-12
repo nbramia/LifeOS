@@ -149,6 +149,32 @@ request/response shapes.
   Re-authenticating (see [Operations § Monarch Money](operations.md#monarch-money-financial-data))
   makes the worker's next tick resolve it automatically.
 
+## Docket mirror (optional)
+
+When `LIFEOS_DOCKET_URL` and a token are both set, LifeOS mirrors the human
+queue into a Docket task app. Unset, nothing runs and
+the queue behaves as described above.
+
+- Every open card becomes a Docket task (slug `lifeos-hq-<card id>`) in the
+  configured area, assigned to the first human actor. Its body carries the
+  card's notes, `done_when`, source host/cwd/session, and a line saying that
+  marking it done resolves the card.
+- Marking the Docket task done or canceled resolves the card with the note
+  `Done in Docket (<key>)` or `Canceled in Docket (<key>)`. Resolving a card
+  in LifeOS completes its Docket task.
+- A background pass runs every `LIFEOS_DOCKET_SYNC_SECONDS`, and within a
+  couple of seconds of a card being filed or resolved. The area is created
+  if it does not exist. A Docket outage is logged (counts, slugs and status
+  codes only) and retried on the next pass; it never blocks filing or
+  resolving cards.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `LIFEOS_DOCKET_URL` | unset | Docket base URL, e.g. `http://127.0.0.1:7300` |
+| `LIFEOS_DOCKET_TOKEN` / `LIFEOS_DOCKET_TOKEN_FILE` | unset | Bearer token, or a file holding it (the file wins when it exists) |
+| `LIFEOS_DOCKET_AREA` | `LifeOS asks` | Docket area the tasks live in |
+| `LIFEOS_DOCKET_SYNC_SECONDS` | `60` | Seconds between passes |
+
 ## In `/chat`
 
 Asked "what's waiting on me", the orchestrator lists open cards with
@@ -187,11 +213,12 @@ prompt.
 - [Agent Viz — Product](../specs/product/agent-viz.md) — The `/agents` board's Human queue lane is the derived view of these cards
 
 ### Guides
-- [Configuration](configuration.md) — `LIFEOS_HUMAN_QUEUE_POLL_SECONDS`
+- [Configuration](configuration.md) — `LIFEOS_HUMAN_QUEUE_POLL_SECONDS`, `LIFEOS_DOCKET_*`
 - [Doctor Bot](doctor-bot.md) — Files a card when a repair needs the operator
 - [Operations](operations.md) — Monarch re-auth procedure
 
 ### Code References
+- [`api/services/docket_mirror.py`](../../api/services/docket_mirror.py) — Optional Docket mirror
 - [`api/services/human_queue.py`](../../api/services/human_queue.py) — Card shape, dedupe, `done_when` validation
 - [`api/routes/tasks.py`](../../api/routes/tasks.py) — REST routes
 - [`api/services/agent_worker/worker.py`](../../api/services/agent_worker/worker.py) — `_process_human_queue` poll tick

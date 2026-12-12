@@ -938,6 +938,33 @@ class Settings(BaseSettings):
         description="How often the agent worker checks Human-queue cards' "
                     "done_when conditions (#852)."
     )
+    docket_url: str = Field(
+        default="",
+        alias="LIFEOS_DOCKET_URL",
+        description="Base URL of a Docket task app (e.g. http://127.0.0.1:7300). "
+                    "With a token, mirrors the human queue into Docket."
+    )
+    docket_token: str = Field(
+        default="",
+        alias="LIFEOS_DOCKET_TOKEN",
+        description="Bearer token for the Docket API."
+    )
+    docket_token_file: str = Field(
+        default="",
+        alias="LIFEOS_DOCKET_TOKEN_FILE",
+        description="Path to a file holding the Docket token. Wins over "
+                    "LIFEOS_DOCKET_TOKEN when the file exists."
+    )
+    docket_area: str = Field(
+        default="LifeOS asks",
+        alias="LIFEOS_DOCKET_AREA",
+        description="Docket space (area) the mirrored human-queue tasks live in."
+    )
+    docket_sync_seconds: float = Field(
+        default=60.0,
+        alias="LIFEOS_DOCKET_SYNC_SECONDS",
+        description="Seconds between Docket mirror reconcile passes."
+    )
     agent_worker_autostart: bool = Field(
         default=False,
         alias="LIFEOS_AGENT_WORKER_AUTOSTART",
