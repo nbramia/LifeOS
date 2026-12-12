@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from api.services import human_queue
+from api.services.task_manager import get_task_manager
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -124,12 +125,14 @@ class DocketMirror:
         interval: float = 60.0,
         list_cards: Callable[[], list[dict]] = human_queue.list_open_cards,
         resolve_card: Callable[..., Any] = human_queue.resolve_card,
+        lookup_card: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self._client = client
         self._area = area
         self._interval = interval
         self._list_cards = list_cards
         self._resolve_card = resolve_card
+        self._lookup_card = lookup_card or (lambda card_id: get_task_manager().get(card_id))
         self._space_id: Optional[str] = None
         self._owner_id: Optional[str] = None
         self._sent: dict[str, str] = {}
@@ -146,7 +149,7 @@ class DocketMirror:
         self._thread.start()
         logger.info("Docket mirror started")
 
-    def stop(self, timeout: float = 10.0) -> None:
+    def stop(self, timeout: float = 6.0) -> None:
         self._stop_event.set()
         self._poke_event.set()
         if self._thread is not None:
@@ -162,12 +165,14 @@ class DocketMirror:
         while not self._stop_event.is_set():
             try:
                 self.reconcile()
-            except Exception:
-                logger.exception("docket_mirror: unexpected pass failure")
+            except Exception as e:
+                # Type only: the message may carry card content.
+                logger.error("docket_mirror: unexpected pass failure (%s)", type(e).__name__)
             if self._poke_event.wait(self._interval) and not self._stop_event.is_set():
-                # Brief settle so a burst of writes becomes one pass.
+                # Clear before the settle wait so a poke arriving during it
+                # still triggers the next pass.
+                self._poke_event.clear()
                 self._stop_event.wait(_POKE_DELAY)
-            self._poke_event.clear()
 
     # -- one pass --------------------------------------------------------
     def reconcile(self) -> None:
@@ -208,12 +213,57 @@ class DocketMirror:
             if not cursor:
                 return items
 
+    def _card_is_closed(self, card_id: str) -> bool:
+        """Authoritative per-card check: the card exists and is done or
+        cancelled. A missing card (an empty or partial listing, a reindex)
+        is not evidence that it was resolved."""
+        task = self._lookup_card(card_id)
+        return task is not None and task.status in ("done", "cancelled")
+
     def _reconcile(self) -> None:
         self._ensure_ids()
         cards = {c["id"]: c for c in self._list_cards()}
+        items = self._list_items()
+
+        # An open card whose Docket item is gone (deleted there) is re-sent.
+        present = {i.get("slug") for i in items}
+        for card_id in cards:
+            slug = SLUG_PREFIX + card_id
+            if slug not in present:
+                self._sent.pop(slug, None)
+
+        resolved = completed = 0
+        closed_now: set[str] = set()
+        for item in items:
+            if self._stop_event.is_set():
+                return
+            slug = item.get("slug") or ""
+            if not slug.startswith(SLUG_PREFIX):
+                continue
+            card_id = slug[len(SLUG_PREFIX):]
+            status = (item.get("work") or {}).get("status")
+            key = item.get("key") or slug
+            if status in _DONE_STATUSES:
+                if card_id in cards:
+                    verb = "Done" if status == "done" else "Canceled"
+                    if self._resolve_card(card_id, note=f"{verb} in Docket ({key})") is None:
+                        logger.warning("docket_mirror: resolve failed for %s", slug)
+                        continue
+                    self._sent.pop(slug, None)
+                    closed_now.add(card_id)
+                    resolved += 1
+            elif card_id not in cards and self._card_is_closed(card_id):
+                self._client.request(
+                    "POST", f"/api/items/{urllib.parse.quote(str(item['id']), safe='')}/complete", {}
+                )
+                completed += 1
 
         upserts = 0
         for card_id, card in cards.items():
+            if self._stop_event.is_set():
+                return
+            if card_id in closed_now:
+                continue
             slug = SLUG_PREFIX + card_id
             body = _card_body(card)
             digest = hashlib.sha256(f"{card['title']}\0{body}".encode("utf-8")).hexdigest()
@@ -234,23 +284,6 @@ class DocketMirror:
             self._sent[slug] = digest
             upserts += 1
 
-        resolved = completed = 0
-        for item in self._list_items():
-            slug = item.get("slug") or ""
-            if not slug.startswith(SLUG_PREFIX):
-                continue
-            card_id = slug[len(SLUG_PREFIX):]
-            status = (item.get("work") or {}).get("status")
-            key = item.get("key") or slug
-            is_open = card_id in cards
-            if status in _DONE_STATUSES and is_open:
-                verb = "Done" if status == "done" else "Canceled"
-                self._resolve_card(card_id, note=f"{verb} in Docket ({key})")
-                self._sent.pop(slug, None)
-                resolved += 1
-            elif not is_open and status not in _DONE_STATUSES:
-                self._client.request("POST", f"/api/items/{urllib.parse.quote(str(item['id']), safe='')}/complete", {})
-                completed += 1
         if upserts or resolved or completed:
             logger.info(
                 "docket_mirror: pass done upserted=%d resolved=%d completed=%d",

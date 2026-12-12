@@ -142,8 +142,8 @@ def _poke_docket() -> None:
     try:
         from api.services import docket_mirror
         docket_mirror.poke()
-    except Exception:
-        logger.debug("human_queue: docket poke failed", exc_info=True)
+    except Exception as e:
+        logger.debug("human_queue: docket poke failed (%s)", type(e).__name__)
 
 
 def _has_tag(task: Task, tag: str) -> bool:

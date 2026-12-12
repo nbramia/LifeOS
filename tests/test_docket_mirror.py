@@ -3,6 +3,7 @@ and a real TaskManager on a temp vault. Synthetic data only."""
 import json
 import logging
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -277,14 +278,113 @@ def test_token_file_beats_env_token(monkeypatch, tmp_path):
 def test_poke_triggers_a_prompt_pass(fake, tm, monkeypatch):
     monkeypatch.setattr(docket_mirror, "_POKE_DELAY", 0.05)
     mirror = docket_mirror.DocketMirror(docket_mirror.DocketClient(fake.url, TOKEN), interval=3600)
+    passes = []
+    original = mirror.reconcile
+
+    def counted():
+        original()
+        passes.append(1)
+
+    mirror.reconcile = counted
     monkeypatch.setattr(docket_mirror, "_mirror", mirror)
     mirror.start()
     try:
+        _wait_for(lambda: len(passes) == 1)  # initial pass done; thread idle on a 1h interval
+        assert not fake.items
         card = human_queue.add_card("Task one")  # pokes
-        for _ in range(100):
-            if f"lifeos-hq-{card.id}" in fake.items:
-                break
-            threading.Event().wait(0.05)
+        _wait_for(lambda: len(passes) == 2)
         assert f"lifeos-hq-{card.id}" in fake.items
     finally:
         mirror.stop()
+
+
+def _wait_for(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not met in time")
+
+
+def test_empty_card_listing_does_not_complete_open_cards(fake, tm):
+    card = human_queue.add_card("Task one")
+    mirror = make_mirror(fake)
+    mirror.reconcile()
+    mirror._list_cards = lambda: []  # partial listing during a reindex
+    mirror.reconcile()
+    assert not [c for c in fake.calls if c[1].endswith("/complete")]
+    assert fake.items[f"lifeos-hq-{card.id}"]["work"]["status"] == "open"
+    assert tm.get(card.id).status == "blocked"
+
+
+def test_card_missing_from_task_manager_is_left_alone(fake, tm):
+    human_queue.add_card("Task one")
+    mirror = make_mirror(fake)
+    mirror.reconcile()
+    mirror._list_cards = lambda: []
+    mirror._lookup_card = lambda card_id: None
+    mirror.reconcile()
+    assert not [c for c in fake.calls if c[1].endswith("/complete")]
+
+
+def test_deleted_docket_item_is_recreated(fake, tm):
+    card = human_queue.add_card("Task one")
+    mirror = make_mirror(fake)
+    mirror.reconcile()
+    del fake.items[f"lifeos-hq-{card.id}"]
+    mirror.reconcile()
+    assert f"lifeos-hq-{card.id}" in fake.items
+    assert len(fake.puts()) == 2
+
+
+def test_failed_resolve_is_not_counted_and_retries(fake, tm, caplog):
+    card = human_queue.add_card("Secret synthetic title")
+    mirror = make_mirror(fake)
+    mirror.reconcile()
+    fake.items[f"lifeos-hq-{card.id}"]["work"]["status"] = "done"
+    real = human_queue.resolve_card
+    calls = []
+    mirror._resolve_card = lambda *a, **k: calls.append(a) or None
+    with caplog.at_level(logging.INFO, logger="api.services.docket_mirror"):
+        mirror.reconcile()
+    assert "resolve failed for lifeos-hq-" in caplog.text
+    assert "resolved=1" not in caplog.text
+    assert "Secret synthetic" not in caplog.text
+    mirror._resolve_card = real
+    mirror.reconcile()
+    assert len(calls) == 1
+    assert tm.get(card.id).status == "done"
+
+
+def test_stop_event_aborts_pass_between_calls(fake, tm):
+    for i in range(3):
+        human_queue.add_card(f"Task {i}")
+    mirror = make_mirror(fake)
+    mirror._stop_event.set()
+    mirror.reconcile()
+    assert not fake.puts()
+
+
+def test_unexpected_pass_failure_log_has_no_exception_text(fake, tm, caplog, monkeypatch):
+    def boom():
+        raise RuntimeError("synthetic-secret-content")
+    mirror = docket_mirror.DocketMirror(
+        docket_mirror.DocketClient(fake.url, TOKEN), interval=3600, list_cards=boom
+    )
+    with caplog.at_level(logging.DEBUG):
+        mirror.start()
+        _wait_for(lambda: "unexpected pass failure" in caplog.text)
+        mirror.stop()
+    assert "RuntimeError" in caplog.text
+    assert "synthetic-secret-content" not in caplog.text
+
+
+def test_poke_wrapper_log_has_no_exception_text(tm, caplog, monkeypatch):
+    def boom():
+        raise RuntimeError("synthetic-secret-content")
+    monkeypatch.setattr(docket_mirror, "poke", boom)
+    with caplog.at_level(logging.DEBUG):
+        human_queue.add_card("Task one")
+    assert "poke failed (RuntimeError)" in caplog.text
+    assert "synthetic-secret-content" not in caplog.text
