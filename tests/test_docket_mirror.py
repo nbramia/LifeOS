@@ -22,7 +22,8 @@ class FakeDocket:
         self.spaces = []
         self.actors = [
             {"id": "act-bot", "handle": "bot", "kind": "agent"},
-            {"id": "act-owner", "handle": "owner", "kind": "human"},
+            {"id": "act-guest", "handle": "guest", "kind": "human", "is_owner": False},
+            {"id": "act-owner", "handle": "owner", "kind": "human", "is_owner": True},
         ]
         self.items = {}  # slug -> item
         self.calls = []  # (method, path, body)
@@ -42,7 +43,7 @@ class FakeDocket:
             self.spaces.append(space)
             return space
         if method == "GET" and p == "/api/actors":
-            return self.actors
+            return {"data": self.actors, "next_cursor": None}
         if method == "PUT" and p.startswith("/api/items/by-slug/"):
             slug = p.rsplit("/", 1)[1]
             item = self.items.get(slug)

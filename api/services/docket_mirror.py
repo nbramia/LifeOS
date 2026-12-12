@@ -99,6 +99,13 @@ class DocketClient:
             raise DocketError(f"{method} {path.split('?')[0]} returned invalid JSON") from None
 
 
+def _rows(response: Any) -> list[dict]:
+    """A Docket list response: a bare JSON list, or a page `{"data": [...]}`."""
+    if isinstance(response, dict):
+        response = response.get("data")
+    return [r for r in (response or []) if isinstance(r, dict)]
+
+
 def _card_body(card: dict) -> str:
     parts: list[str] = []
     if card.get("notes"):
@@ -184,7 +191,7 @@ class DocketMirror:
 
     def _ensure_ids(self) -> None:
         if self._space_id is None:
-            spaces = self._client.request("GET", "/api/spaces") or []
+            spaces = _rows(self._client.request("GET", "/api/spaces"))
             match = next((s for s in spaces if s.get("name") == self._area), None)
             if match is None:
                 match = self._client.request(
@@ -194,8 +201,9 @@ class DocketMirror:
                 raise DocketError("space lookup returned no id")
             self._space_id = match["id"]
         if self._owner_id is None:
-            actors = self._client.request("GET", "/api/actors") or []
-            owner = next((a for a in actors if a.get("kind") == "human"), None)
+            actors = _rows(self._client.request("GET", "/api/actors"))
+            humans = [a for a in actors if a.get("kind") == "human"]
+            owner = next((a for a in humans if a.get("is_owner")), None) or next(iter(humans), None)
             if owner is None or not owner.get("id"):
                 raise DocketError("no human actor found")
             self._owner_id = owner["id"]
