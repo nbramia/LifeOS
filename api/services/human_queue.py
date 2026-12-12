@@ -137,6 +137,15 @@ def validate_done_when(done_when: Optional[dict]) -> Optional[dict]:
     )
 
 
+def _poke_docket() -> None:
+    """Ask the optional Docket mirror for a prompt pass; never raises."""
+    try:
+        from api.services import docket_mirror
+        docket_mirror.poke()
+    except Exception:
+        logger.debug("human_queue: docket poke failed", exc_info=True)
+
+
 def _has_tag(task: Task, tag: str) -> bool:
     return any(t.lstrip("#").lower() == tag for t in task.tags)
 
@@ -219,12 +228,13 @@ def add_card(
             update_kwargs["fields"] = fields
         task = manager.update(existing.id, **update_kwargs)
         if task is not None:
+            _poke_docket()
             return task
         # Rare race: the card was deleted between the lookup above and the
         # update (e.g. an operator deleted it by hand in Obsidian just now).
         # Fall through and file a fresh card rather than raising.
 
-    return manager.create(
+    created = manager.create(
         description=title,
         status=STATUS_OPEN,
         tags=[TAG],
@@ -232,6 +242,8 @@ def add_card(
         fields=fields,
         _log_content=_log_content,
     )
+    _poke_docket()
+    return created
 
 
 def resolve_card(id_or_key: str, note: Optional[str] = None) -> Optional[Task]:
@@ -247,6 +259,7 @@ def resolve_card(id_or_key: str, note: Optional[str] = None) -> Optional[Task]:
     resolved = get_task_manager().update(card.id, status="done", notes=new_notes)
     if resolved is not None:
         _wake_linked_waits(card.id)
+        _poke_docket()
     return resolved
 
 

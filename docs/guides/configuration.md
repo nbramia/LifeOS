@@ -228,6 +228,11 @@ Engine-assigned task worker. Product spec: [agent-worker.md](../specs/product/ag
 | `LIFEOS_AGENT_WORKER_AUTOSTART` | bool | `false` | When `true`, the worker starts on boot. Default off to require explicit opt-in. |
 | `LIFEOS_AGENT_WORKER_POLL_SECONDS` | float | `60` | Poll interval for new engine-assigned tasks. |
 | `LIFEOS_HUMAN_QUEUE_POLL_SECONDS` | float | `300` | Poll interval for Human-queue `done_when` checks. See [human-queue.md](human-queue.md). |
+| `LIFEOS_DOCKET_URL` | string | unset | Docket base URL. With a token, mirrors the human queue into Docket. See [human-queue.md](human-queue.md#docket-mirror-optional). |
+| `LIFEOS_DOCKET_TOKEN` | string | unset | Docket bearer token. |
+| `LIFEOS_DOCKET_TOKEN_FILE` | path | unset | File holding the Docket token; wins over `LIFEOS_DOCKET_TOKEN` when it exists. |
+| `LIFEOS_DOCKET_AREA` | string | `LifeOS asks` | Docket area the mirrored tasks live in (created if missing). |
+| `LIFEOS_DOCKET_SYNC_SECONDS` | float | `60` | Seconds between Docket mirror passes. |
 | `LIFEOS_AGENT_DEFAULT_BUDGET_DOLLARS` | float | `10.00` | Per-task $-cap when the task title doesn't specify one — a backstop, not a quota ordinary tasks are expected to approach. |
 | `LIFEOS_AGENT_DEFAULT_WALL_SECONDS` | int | `14400` (4 h) | Per-task wall-time cap when title doesn't specify. |
 | `LIFEOS_AGENT_DEFAULT_MAX_TOKENS` | int \| None | `None` | Per-task token cap. Unset (default) means no token cap applies; set only when a title doesn't already name one explicitly (e.g. "50k tokens"). |
