@@ -300,9 +300,9 @@ class IndexerService:
         """What the vector store needs to match ``LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS``.
 
         The globs the store was last reconciled with are recorded in the index
-        state. When they differ from the current ones, indexed files that now
-        match have chunks to remove, and files that no longer match have none
-        and must be embedded again. Only the state is read.
+        state. When they differ from the current ones, indexed files matching
+        only the current globs have chunks to remove, and files matching only
+        the recorded globs have none and must be embedded. Only the state is read.
 
         Returns:
             ``(to_purge, to_reembed, current_globs)``: state keys of files whose
