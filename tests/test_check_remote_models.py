@@ -219,7 +219,7 @@ def test_watch_records_a_baseline_then_alerts_a_new_id_once(probe_mod, monkeypat
     assert run() == []  # nothing new
     listed.append(WATCHED_NEW)
     problems = run()
-    assert [key for key, _ in problems] == [f"watch:{WATCHED_NEW}"]
+    assert [key for key, _ in problems] == [f"watch:example-flash:{WATCHED_NEW}"]
     assert WATCHED_NEW in problems[0][1] and WATCHED_OLD not in problems[0][1]
     assert run() == []  # alerted once only
     state = json.loads((tmp_path / "state" / "model-probe.json").read_text())
@@ -238,7 +238,7 @@ def test_watch_listing_failure_keeps_baseline_and_alerts_after_three_runs(probe_
     assert run() == [] and run() == []
     assert [key for key, _ in run()] == ["watch:list"]
     status[0] = [WATCHED_OLD, WATCHED_NEW]
-    assert [key for key, _ in run()] == [f"watch:{WATCHED_NEW}"]  # baseline survived the outage
+    assert [key for key, _ in run()] == [f"watch:example-flash:{WATCHED_NEW}"]  # baseline survived the outage
 
 
 def test_invalid_watch_pattern_is_reported(probe_mod, monkeypatch, tmp_path, capsys):
@@ -251,3 +251,35 @@ def test_no_watch_configured_never_lists_models(probe_mod, monkeypatch, tmp_path
     def listing():
         raise AssertionError("model list fetched with no watch configured")
     assert _run_watch(probe_mod, monkeypatch, tmp_path, capsys, listing) == []
+
+
+@pytest.mark.parametrize("body", [{}, {"data": []}, {"data": [None, 3]}, {"data": "x"}, []])
+def test_malformed_or_empty_model_list_counts_as_a_listing_failure(probe_mod, monkeypatch, tmp_path, capsys, body):
+    """Never recorded as a baseline, never crashes the retired-model probe."""
+    monkeypatch.setattr(probe_mod.settings, "model_watch", "example-flash")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=body)
+        if json.loads(request.content)["model"] == GONE:
+            return httpx.Response(404)
+        return httpx.Response(200, json={"choices": []})
+
+    monkeypatch.setattr(probe_mod.httpx, "Client", lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("LIFEOS_INFRA_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr("sys.argv", ["check_remote_models.py"])
+    for _ in range(3):
+        assert probe_mod.main() == 0
+    keys = [line.split("\t", 1)[0] for line in capsys.readouterr().out.splitlines()]
+    assert keys.count(f"model:{GONE}") == 3  # retired-model alerts still go out every run
+    assert keys.count("watch:list") == 1  # third failed listing
+    assert json.loads((tmp_path / "state" / "model-probe.json").read_text())["watch"] == {}
+
+
+def test_overlapping_patterns_get_distinct_alert_keys(probe_mod, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(probe_mod.settings, "model_watch", "example-flash, example")
+    listed = [WATCHED_OLD]
+    assert _run_watch(probe_mod, monkeypatch, tmp_path, capsys, lambda: listed) == []
+    listed.append(WATCHED_NEW)
+    keys = [key for key, _ in _run_watch(probe_mod, monkeypatch, tmp_path, capsys, lambda: listed)]
+    assert keys == [f"watch:example-flash:{WATCHED_NEW}", f"watch:example:{WATCHED_NEW}"]

@@ -112,10 +112,22 @@ def probe(client: httpx.Client, base_url: str, model: str) -> tuple[str, str]:
 
 
 def list_models(client: httpx.Client, base_url: str) -> list[str]:
-    """Every model id the provider lists."""
+    """Every model id the provider lists; ValueError on a malformed or empty list.
+
+    An empty list is never a real answer from a provider that serves the
+    configured models, and recording it as a baseline would alert every
+    matching id as new on the next good run.
+    """
     response = client.get(f"{base_url}/v1/models")
     response.raise_for_status()
-    return [item["id"] for item in response.json().get("data", []) if item.get("id")]
+    body = response.json()
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, list):
+        raise ValueError("model list has no data array")
+    ids = [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]]
+    if not ids:
+        raise ValueError("model list is empty")
+    return ids
 
 
 def watch(
@@ -151,7 +163,7 @@ def watch(
         if pattern in seen:
             new = [m for m in matching if m not in seen[pattern]]
             if new:
-                problems.append((f"watch:{new[0]}", f"The remote provider now serves {', '.join(new)}, new since the last check (LIFEOS_MODEL_WATCH '{pattern}'). Nothing switches to it by itself; configured models are unchanged."))
+                problems.append((f"watch:{pattern}:{new[0]}", f"The remote provider now serves {', '.join(new)}, new since the last check (LIFEOS_MODEL_WATCH '{pattern}'). Nothing switches to it by itself; configured models are unchanged."))
             updated[pattern] = sorted(set(seen[pattern]) | set(matching))
         else:
             updated[pattern] = matching
