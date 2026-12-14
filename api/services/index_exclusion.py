@@ -1,7 +1,9 @@
 """Vault paths kept out of the index and out of search, decided from the path alone.
 
 The globs come from ``LIFEOS_VAULT_INDEX_EXCLUDE_GLOBS``. They are vault-relative,
-case-insensitive, and use ``*`` (within a folder), ``**`` (across folders) and ``?``.
+case-insensitive, and use ``*`` (within a folder), ``**`` (across folders) and ``?``. An entry starting with
+``!`` removes matches: a path matches a list when it matches at least one positive
+glob and no ``!`` glob. A list of only ``!`` entries matches nothing.
 """
 from __future__ import annotations
 
@@ -40,20 +42,29 @@ def _glob_to_regex(glob: str) -> re.Pattern:
 
 
 @lru_cache(maxsize=16)
-def _compile(globs: tuple[str, ...]) -> tuple[re.Pattern, ...]:
-    return tuple(_glob_to_regex(g) for g in globs)
+def _compile(globs: tuple[str, ...]) -> tuple[tuple[re.Pattern, ...], tuple[re.Pattern, ...]]:
+    positive = tuple(_glob_to_regex(g) for g in globs if not g.lstrip().startswith("!"))
+    negative = tuple(_glob_to_regex(g.lstrip()[1:]) for g in globs if g.lstrip().startswith("!"))
+    return positive, negative
+
+
+def _matches_forms(forms: Iterable[str], globs: Iterable[str]) -> bool:
+    """Whether some form matches a positive glob and no form matches a ``!`` glob."""
+    positive, negative = _compile(tuple(globs))
+    forms = [str(f).replace("\\", "/") for f in forms]
+    if any(p.fullmatch(f) for p in negative for f in forms):
+        return False
+    return any(p.fullmatch(f) for p in positive for f in forms)
 
 
 def matches_exclude_globs(rel_path: str, globs: Iterable[str]) -> bool:
-    """Whether a vault-relative POSIX path (or chunk id tail) matches any glob."""
-    patterns = _compile(tuple(globs))
-    rel = str(rel_path).replace("\\", "/")
-    return any(p.fullmatch(rel) for p in patterns)
+    """Whether a vault-relative POSIX path (or chunk id tail) matches the glob list."""
+    return _matches_forms([rel_path], globs)
 
 
 def glob_path_matcher(globs: Iterable[str]) -> Optional[Callable[[str], bool]]:
     """
-    A test for whether a note path or chunk id falls under any of ``globs``.
+    A test for whether a note path or chunk id falls under the glob list ``globs``.
 
     Args:
         globs: Vault-relative globs
@@ -74,7 +85,7 @@ def glob_path_matcher(globs: Iterable[str]) -> Optional[Callable[[str], bool]]:
             return False
         # Chunk ids (``{path}_{n}``, ``{path}::{n}``, ``{path}::summary``) match as their file.
         base = re.sub(r"(?:::(?:\d+|summary)|_\d+)$", "", rel)
-        return matches_exclude_globs(rel, globs) or matches_exclude_globs(base, globs)
+        return _matches_forms((rel, base), globs)
 
     return excluded
 

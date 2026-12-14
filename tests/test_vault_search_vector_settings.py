@@ -8,7 +8,7 @@ import pytest
 from api.services.bm25_index import BM25Index
 from api.services.bulk_content import bulk_path_matcher, no_people_folder_matcher
 from api.services.hybrid_search import HybridSearch
-from api.services.index_exclusion import glob_path_matcher, vector_exclude_matcher
+from api.services.index_exclusion import glob_path_matcher, matches_exclude_globs, vector_exclude_matcher
 from api.services.indexer import VECTOR_EXCLUDE_STATE_KEY, IndexerService
 from api.services import vectorstore as vectorstore_module
 from api.services.vectorstore import VectorStore
@@ -56,7 +56,51 @@ class TestSettings:
         assert fresh.vault_vector_exclude_globs == ["Y/**"]
 
 
+FUNDERS = (
+    "F/*.md,F/Funders/*/*.md,!F/Funders/*/* - *.md,F/Indexes/**,!F/Indexes/Timeline/**"
+)
+
+
+class TestNegatedGlobs:
+    @pytest.mark.parametrize("rel,expected", [
+        ("F/Funders/Acme/Acme.md", True),
+        ("F/Funders/Acme/Acme - Questions.md", False),
+        ("F/Indexes/Timeline/2024.md", False),
+        ("F/Indexes/Funders.md", True),
+        ("F/Overview.md", True),
+        ("Other/a.md", False),
+    ])
+    def test_negated_entry_removes_matches(self, rel, expected):
+        assert matches_exclude_globs(rel, FUNDERS.split(",")) is expected
+
+    def test_negation_is_case_insensitive_and_order_independent(self):
+        assert matches_exclude_globs("a/B.md", ["!A/B.md", "a/**"]) is False
+        assert matches_exclude_globs("a/c.md", ["!A/B.md", "a/**"]) is True
+
+    def test_only_negated_entries_match_nothing(self):
+        assert matches_exclude_globs("a/b.md", ["!a/c.md"]) is False
+
+    def test_tail_check_cannot_bypass_negation(self, vault_settings):
+        matcher = glob_path_matcher(["Notes/**", "!Notes/Keep/*.md"])
+        for tail in ("", "_3", "::2", "::summary"):
+            assert matcher(abs_path(vault_settings, f"Notes/Keep/a.md{tail}")) is False
+            assert matcher(abs_path(vault_settings, f"Notes/Other/a.md{tail}")) is True
+
+    def test_glob_path_matcher_with_only_negations_matches_nothing(self, vault_settings):
+        assert glob_path_matcher(["!Notes/a.md"])(abs_path(vault_settings, "Notes/b.md")) is False
+
+
 class TestOrdinaryGlobs:
+    def test_negated_entry_flips_ranking(self, vault_settings, monkeypatch):
+        questions = abs_path(vault_settings, "F/Funders/Acme/Acme - Questions.md")
+        profile = abs_path(vault_settings, "F/Funders/Acme/Acme.md")
+        monkeypatch.setattr(settings, "vault_no_people_paths_raw", "F")
+        monkeypatch.setattr(settings, "vault_search_ordinary_globs_raw", "F/Funders/*/*.md")
+        assert bulk_path_matcher()(questions) is False
+        monkeypatch.setattr(settings, "vault_search_ordinary_globs_raw", "F/Funders/*/*.md,!F/Funders/*/* - *.md")
+        assert bulk_path_matcher()(questions) is True
+        assert bulk_path_matcher()(profile) is False
+
     @pytest.mark.parametrize("rel,bulk", [
         (f"{KB}/Raw/a.md", True),
         (f"{KB}/Synthesis/a.md", False),
@@ -225,6 +269,15 @@ class TestVectorPurge:
         indexed_vault.index_all(skip_summaries=True)
         assert VECTOR_EXCLUDE_STATE_KEY not in json.loads(indexed_vault.state_file.read_text())
         assert indexed_vault.scan_changes(compare_tags=False)["vector_purge"] == 2
+
+    def test_negated_entry_keeps_a_note_in_the_vector_store(self, indexed_vault, monkeypatch):
+        monkeypatch.setattr(settings, "vault_vector_exclude_globs_raw", f"{KB}/Raw/**,!{KB}/Raw/b.md")
+
+        changes = indexed_vault.scan_changes(compare_tags=False)
+        indexed_vault.index_all(skip_summaries=True)
+
+        assert changes["vector_purge"] == 1
+        assert indexed_vault.vector_store.deleted == [[str(indexed_vault.root / f"{KB}/Raw/a.md")]]
 
     def test_files_that_stop_matching_are_embedded_again(self, indexed_vault, monkeypatch):
         monkeypatch.setattr(settings, "vault_vector_exclude_globs_raw", f"{KB}/Raw/**")
