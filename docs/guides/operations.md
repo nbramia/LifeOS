@@ -172,6 +172,8 @@ The infra watchdog runs it hourly and forwards each problem to Telegram under it
 
 When a model is retired, change every place the alert names to a served id, then rerun the script.
 
+**Watching for new releases.** Set `LIFEOS_MODEL_WATCH` to comma-separated regexes (for example `deepseek`) and the same run also lists the provider's models (`GET <base>/v1/models`). The first run with a pattern records the ids it already matches without alerting; an id that appears after that is alerted once, naming the pattern. Nothing switches to the new id by itself. The known ids live under `watch` in `model-probe.json`; removing a pattern drops them, and adding it back starts a fresh baseline. A model list that cannot be fetched alerts after 3 runs in a row.
+
 ## Alerting Severities
 
 | Severity | When Sent | Examples |

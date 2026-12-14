@@ -8,6 +8,11 @@ collects model ids from LifeOS's own settings (`LIFEOS_REMOTE_LLM_MODEL`,
 `LIFEOS_MODEL_PROBE_SOURCES` (a local path, or `host:path` read over ssh),
 then sends each id one tiny completion on the remote provider.
 
+It also watches the provider's model list (`GET <base>/v1/models`) for new
+ids matching `LIFEOS_MODEL_WATCH` (comma-separated regexes). The first run
+with a pattern records the ids it already matches without alerting; each id
+that appears after that is reported once, so a new release is noticed.
+
 Output: one line per problem worth alerting on, `<key>\\t<message>`, for the
 infra watchdog to forward. A retired model (404) or a rejected key (401/403)
 is reported at once; a transient failure (timeout, 5xx, other 4xx) and an
@@ -106,6 +111,65 @@ def probe(client: httpx.Client, base_url: str, model: str) -> tuple[str, str]:
     return "transient", f"HTTP {response.status_code}"
 
 
+def list_models(client: httpx.Client, base_url: str) -> list[str]:
+    """Every model id the provider lists; ValueError on a malformed or empty list.
+
+    An empty list is never a real answer from a provider that serves the
+    configured models, and recording it as a baseline would alert every
+    matching id as new on the next good run.
+    """
+    response = client.get(f"{base_url}/v1/models")
+    response.raise_for_status()
+    body = response.json()
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, list):
+        raise ValueError("model list has no data array")
+    ids = [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]]
+    if not ids:
+        raise ValueError("model list is empty")
+    return ids
+
+
+def watch(
+    client: httpx.Client, base_url: str, patterns: list[str],
+    seen: dict[str, list[str]], strikes: dict[str, int], next_strikes: dict[str, int],
+) -> tuple[dict[str, list[str]], list[tuple[str, str]]]:
+    """New listed ids per watch pattern: (updated seen ids, problems).
+
+    A pattern with no entry in `seen` is new: the ids it matches now become
+    its baseline and nothing is reported. Listing failures count strikes like
+    a transient probe failure, and the baseline is kept as it was.
+    """
+    if not patterns:
+        return {}, []
+    try:
+        listed = list_models(client, base_url)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        key = "watch:list"
+        next_strikes[key] = strikes.get(key, 0) + 1
+        problems = []
+        if next_strikes[key] >= STRIKES:
+            problems.append((key, f"The model probe could not list the remote provider's models for {next_strikes[key]} runs ({type(exc).__name__}), so new releases matching LIFEOS_MODEL_WATCH are not being noticed."))
+        return {p: seen[p] for p in patterns if p in seen}, problems
+    updated: dict[str, list[str]] = {}
+    problems: list[tuple[str, str]] = []
+    for pattern in patterns:
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            problems.append((f"watch-pattern:{pattern}", f"LIFEOS_MODEL_WATCH entry '{pattern}' is not a valid regex ({exc}), so it watches nothing."))
+            continue
+        matching = sorted(m for m in listed if regex.search(m))
+        if pattern in seen:
+            new = [m for m in matching if m not in seen[pattern]]
+            if new:
+                problems.append((f"watch:{pattern}:{new[0]}", f"The remote provider now serves {', '.join(new)}, new since the last check (LIFEOS_MODEL_WATCH '{pattern}'). Nothing switches to it by itself; configured models are unchanged."))
+            updated[pattern] = sorted(set(seen[pattern]) | set(matching))
+        else:
+            updated[pattern] = matching
+    return updated, problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--verbose", action="store_true", help="print every result to stderr")
@@ -159,8 +223,16 @@ def main() -> int:
                 if next_strikes[key] >= STRIKES:
                     problems.append((key, f"Remote model {model} has failed {next_strikes[key]} probes in a row ({detail}). Configured in: {used_in}."))
 
+        watched, watch_problems = watch(
+            client, base_url, _split(settings.model_watch), state.get("watch", {}), strikes, next_strikes,
+        )
+        problems.extend(watch_problems)
+        if args.verbose:
+            for pattern, ids in watched.items():
+                print(f"watch {pattern}: {len(ids)} listed id(s) known", file=sys.stderr)
+
     state_dir.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps({"strikes": next_strikes, "results": results}, indent=1))
+    state_path.write_text(json.dumps({"strikes": next_strikes, "results": results, "watch": watched}, indent=1))
     for key, message in problems:
         print(f"{key}\t{message}")
     return 0
