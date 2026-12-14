@@ -624,7 +624,19 @@ class LocalLLMClient:
             # wait for the end of the stream.
             usage_data: dict = {}
             final_reason = ""
-            async for line in resp.aiter_lines():
+
+            async def _lines():
+                # A connection that drops after the finish chunk loses
+                # nothing the model said: end the stream with what arrived.
+                try:
+                    async for raw in resp.aiter_lines():
+                        yield raw
+                except httpx.HTTPError as exc:
+                    if not final_reason:
+                        raise
+                    logger.warning("LLM stream ended after finish_reason with %s", type(exc).__name__)
+
+            async for line in _lines():
                 if not line.startswith("data: "):
                     continue
                 data_str = line[6:]

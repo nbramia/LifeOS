@@ -97,3 +97,35 @@ def test_non_streaming_null_usage_reports_zero():
         {"model": "m", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": None}
     )
     assert resp.text == "ok" and resp.usage.total_tokens == 0
+
+
+class _DroppingSSE(_SSE):
+    """Streams its chunks, then the connection fails instead of sending [DONE]."""
+
+    async def aiter_lines(self):
+        import httpx
+        for line in self._lines[:-1]:
+            yield line
+        raise httpx.ReadTimeout("stalled")
+
+
+@pytest.mark.asyncio
+async def test_a_drop_after_the_finish_chunk_keeps_the_tool_call():
+    from api.services.llm_client import LocalLLMClient
+    client = LocalLLMClient(base_url="http://fake:8080")
+    client._async_client = _Client(_DroppingSSE([
+        _tool_delta(),
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": None},
+    ]))
+    events = [ev async for ev in client.astream([{"role": "user", "content": "hi"}])]
+    assert [ev["type"] for ev in events] == ["tool_calls", "done"]
+
+
+@pytest.mark.asyncio
+async def test_a_drop_before_any_finish_still_raises():
+    import httpx
+    from api.services.llm_client import LocalLLMClient
+    client = LocalLLMClient(base_url="http://fake:8080")
+    client._async_client = _Client(_DroppingSSE([_tool_delta()]))
+    with pytest.raises(httpx.ReadTimeout):
+        [ev async for ev in client.astream([{"role": "user", "content": "hi"}])]
