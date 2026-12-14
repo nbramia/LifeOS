@@ -1348,6 +1348,15 @@ class Settings(BaseSettings):
                     "host:path read over ssh (e.g. another machine's Hermes "
                     "config). Every id found is probed on the remote provider."
     )
+    model_watch: str = Field(
+        default="",
+        alias="LIFEOS_MODEL_WATCH",
+        description="Comma-separated regexes the remote-model probe matches "
+                    "against the provider's model list (GET <base>/v1/models). "
+                    "The first run with a pattern records the ids it matches; "
+                    "an id that appears later is alerted once, so a new "
+                    "release on the provider is noticed. Empty disables it."
+    )
     remote_llm_model_options: str = Field(
         default="",
         alias="LIFEOS_REMOTE_LLM_MODEL_OPTIONS",

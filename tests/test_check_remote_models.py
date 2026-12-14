@@ -31,6 +31,7 @@ def probe_mod(monkeypatch):
     monkeypatch.setattr(mod.settings, "remote_llm_model", LIVE)
     monkeypatch.setattr(mod.settings, "remote_llm_model_options", f"{GONE}, {LIVE}")
     monkeypatch.setattr(mod.settings, "model_probe_sources", "")
+    monkeypatch.setattr(mod.settings, "model_watch", "")
     return mod
 
 
@@ -181,3 +182,72 @@ def test_models_and_sources_are_checked_in_parallel(probe_mod, monkeypatch, tmp_
     _run(probe_mod, monkeypatch, tmp_path, capsys, [])
     assert time.monotonic() - started < 2.5  # serial would take 5.0+ seconds
     assert probe_mod.TIMEOUT_SECONDS <= 20 and probe_mod.SSH_TIMEOUT_SECONDS <= 20
+
+
+WATCHED_OLD = "accounts/example/models/example-flash-0901"
+WATCHED_NEW = "accounts/example/models/example-flash-1201"
+UNWATCHED = "accounts/example/models/other-model"
+
+
+def _run_watch(probe_mod, monkeypatch, tmp_path, capsys, listing):
+    """One probe run where GET /v1/models returns `listing()` (a list of ids, or an int status)."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert str(request.url) == "https://provider.example.com/inference/v1/models"
+            result = listing()
+            if isinstance(result, int):
+                return httpx.Response(result)
+            return httpx.Response(200, json={"data": [{"id": m} for m in result]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(probe_mod.httpx, "Client", lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("LIFEOS_INFRA_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr("sys.argv", ["check_remote_models.py"])
+    monkeypatch.setattr(probe_mod.settings, "remote_llm_model_options", "")
+    assert probe_mod.main() == 0
+    return [line.split("\t", 1) for line in capsys.readouterr().out.splitlines()]
+
+
+def test_watch_records_a_baseline_then_alerts_a_new_id_once(probe_mod, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(probe_mod.settings, "model_watch", "example-flash")
+    listed = [WATCHED_OLD, UNWATCHED]
+
+    def run():
+        return _run_watch(probe_mod, monkeypatch, tmp_path, capsys, lambda: listed)
+
+    assert run() == []  # first run: baseline only
+    assert run() == []  # nothing new
+    listed.append(WATCHED_NEW)
+    problems = run()
+    assert [key for key, _ in problems] == [f"watch:{WATCHED_NEW}"]
+    assert WATCHED_NEW in problems[0][1] and WATCHED_OLD not in problems[0][1]
+    assert run() == []  # alerted once only
+    state = json.loads((tmp_path / "state" / "model-probe.json").read_text())
+    assert state["watch"] == {"example-flash": [WATCHED_OLD, WATCHED_NEW]}
+
+
+def test_watch_listing_failure_keeps_baseline_and_alerts_after_three_runs(probe_mod, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(probe_mod.settings, "model_watch", "example-flash")
+    status: list = [[WATCHED_OLD]]
+
+    def run():
+        return _run_watch(probe_mod, monkeypatch, tmp_path, capsys, lambda: status[0])
+
+    assert run() == []
+    status[0] = 503
+    assert run() == [] and run() == []
+    assert [key for key, _ in run()] == ["watch:list"]
+    status[0] = [WATCHED_OLD, WATCHED_NEW]
+    assert [key for key, _ in run()] == [f"watch:{WATCHED_NEW}"]  # baseline survived the outage
+
+
+def test_invalid_watch_pattern_is_reported(probe_mod, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(probe_mod.settings, "model_watch", "example-flash, bad[")
+    problems = _run_watch(probe_mod, monkeypatch, tmp_path, capsys, lambda: [WATCHED_OLD])
+    assert [key for key, _ in problems] == ["watch-pattern:bad["]
+
+
+def test_no_watch_configured_never_lists_models(probe_mod, monkeypatch, tmp_path, capsys):
+    def listing():
+        raise AssertionError("model list fetched with no watch configured")
+    assert _run_watch(probe_mod, monkeypatch, tmp_path, capsys, listing) == []
