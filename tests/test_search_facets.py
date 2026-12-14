@@ -328,6 +328,8 @@ def test_vector_search_batches_large_path_sets_and_merges_nearest(monkeypatch):
     monkeypatch.setattr(vsmod, "FILE_PATH_BATCH", 3)
     rows = [(f"/f{i}.md::0", i / 100, f"/f{i}.md") for i in range(10)]
     vs = _vector_store(rows)
+    # A large list is first tried as one wider query; this covers the batched fallback.
+    monkeypatch.setattr(vs, "_query_oversampled", lambda *a, **k: None)
     got = vs.search("q", top_k=2, file_paths=[f"/f{i}.md" for i in range(10)], recency_weight=0.0)
     assert len(vs._collection.wheres) == 4
     assert [r["id"] for r in got] == ["/f0.md::0", "/f1.md::0"]

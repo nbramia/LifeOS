@@ -97,6 +97,11 @@ def _resolve_undated_note_date(path) -> datetime:
 # Reserved key in the index state: file path -> tag tuple used at index time.
 TAG_STATE_KEY = "__tag_phrase_keys__"
 
+# Reserved key in the index state: the LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS the vector
+# store was last reconciled with.
+VECTOR_EXCLUDE_STATE_KEY = "__vector_exclude_globs__"
+RESERVED_STATE_KEYS = frozenset({TAG_STATE_KEY, VECTOR_EXCLUDE_STATE_KEY})
+
 # What a tag lookup gives when the store failed, as opposed to having no row.
 _TAG_LOOKUP_FAILED = object()
 
@@ -276,6 +281,9 @@ class IndexerService:
             ``max_file_bytes`` left out).
         """
         index_state = self._load_index_state()
+        purge, reembed, _globs = self._plan_vector_exclusions(index_state)
+        for key in reembed:
+            index_state.pop(key, None)
         files_to_index, deleted_files, _tag_key, file_count = self._find_changes(
             index_state, force=False, compare_tags=compare_tags
         )
@@ -285,7 +293,71 @@ class IndexerService:
             "deleted": sorted(deleted_files),
             "file_count": file_count,
             "skipped_large": skipped_large,
+            "vector_purge": len(purge),
         }
+
+    def _plan_vector_exclusions(self, index_state: dict) -> tuple[list[str], list[str], list[str]]:
+        """What the vector store needs to match ``LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS``.
+
+        The globs the store was last reconciled with are recorded in the index
+        state. When they differ from the current ones, indexed files matching
+        only the current globs have chunks to remove, and files matching only
+        the recorded globs have none and must be embedded. Only the state is read.
+
+        Returns:
+            ``(to_purge, to_reembed, current_globs)``: state keys of files whose
+            Chroma chunks must go, state keys of files to index again, and the
+            globs to record once that is done
+        """
+        from config.settings import settings
+
+        current = list(settings.vault_vector_exclude_globs)
+        recorded = list(index_state.get(VECTOR_EXCLUDE_STATE_KEY) or [])
+        if current == recorded:
+            return [], [], current
+
+        def matches(globs: list[str], key: str) -> bool:
+            try:
+                rel = Path(key).relative_to(self.vault_path).as_posix()
+            except ValueError:
+                return False
+            return matches_exclude_globs(rel, globs)
+
+        purge, reembed = [], []
+        for key in index_state:
+            if key in RESERVED_STATE_KEYS:
+                continue
+            now = bool(current) and matches(current, key)
+            before = bool(recorded) and matches(recorded, key)
+            if now and not before:
+                purge.append(key)
+            elif before and not now:
+                reembed.append(key)
+        return purge, reembed, current
+
+    def _reconcile_vector_exclusions(self, index_state: dict) -> int:
+        """Bring the vector store in line with the exclusion globs; returns files purged.
+
+        Runs at the start of every index run, so a file that has not changed
+        since it was embedded still loses its chunks. Files that stopped
+        matching are dropped from the state, so this run embeds them. The
+        globs are recorded only after the purge succeeds, so a failed one is
+        retried by the next run.
+        """
+        purge, reembed, current = self._plan_vector_exclusions(index_state)
+        if not purge and not reembed and current == list(index_state.get(VECTOR_EXCLUDE_STATE_KEY) or []):
+            return 0
+        if purge:
+            logger.info(f"Removing {len(purge)} vector-excluded files from the vector store")
+            self.vector_store.delete_documents([os.path.realpath(k) for k in purge])
+        for key in reembed:
+            index_state.pop(key, None)
+        if current:
+            index_state[VECTOR_EXCLUDE_STATE_KEY] = current
+        else:
+            index_state.pop(VECTOR_EXCLUDE_STATE_KEY, None)
+        self._save_index_state(index_state)
+        return len(purge)
 
     def _find_changes(self, index_state: dict, force: bool, compare_tags: bool = True) -> tuple[list, set, dict, int]:
         """Compare the vault with ``index_state``.
@@ -335,7 +407,7 @@ class IndexerService:
                     files_to_index.append((file_path, mtime))
 
         # Determine deleted files (in old state but not in current files)
-        deleted_files = set(index_state.keys()) - set(current_files.keys()) - {TAG_STATE_KEY}
+        deleted_files = set(index_state.keys()) - set(current_files.keys()) - RESERVED_STATE_KEYS
 
         return files_to_index, deleted_files, current_tag_key, len(all_md_files)
 
@@ -405,6 +477,10 @@ class IndexerService:
         # Always load existing state - even in force mode, we track progress
         # so we can resume if interrupted
         index_state = self._load_index_state()
+        try:
+            self._reconcile_vector_exclusions(index_state)
+        except Exception as e:
+            logger.error(f"Could not reconcile vector exclusions; retrying next run: {e}")
 
         tag_keys: dict = index_state.get(TAG_STATE_KEY) or {}
         index_state[TAG_STATE_KEY] = tag_keys
@@ -658,7 +734,12 @@ class IndexerService:
             self._invalidate_queued_summary(file_path)
 
         # Update in vector store (handles deletion of old chunks)
-        self.vector_store.update_document(chunks, metadata)
+        # A vector-excluded note is keyword-searchable only: no embedding, and any
+        # chunks an earlier run stored are removed.
+        if self._is_vector_excluded(path):
+            self.vector_store.delete_document(metadata["file_path"])
+        else:
+            self.vector_store.update_document(chunks, metadata)
 
         # Update in BM25 index for keyword search
         # First delete all existing chunks (numbered + summary) for this file —
@@ -783,6 +864,14 @@ class IndexerService:
         except ValueError:
             return False
         return in_underscore_dir(rel) or matches_exclude_globs(rel.as_posix(), settings.vault_index_exclude_globs)
+
+    def _is_vector_excluded(self, path: Path) -> bool:
+        """Whether a file matches a LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS glob."""
+        from config.settings import settings
+
+        globs = settings.vault_vector_exclude_globs
+        rel = self._rel_path(path) if globs else None
+        return rel is not None and matches_exclude_globs(rel, globs)
 
     def _get_mention_resolver(self, resolver, interaction_store) -> "MentionResolver | None":
         """A resolver over the current people, rebuilt once it has aged out.

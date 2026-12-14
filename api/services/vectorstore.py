@@ -28,6 +28,8 @@ TAG_KEY_PREFIX = "tag:"
 # A ``file_path $in`` list is split into batches of this many paths so no
 # single query carries an oversized parameter list.
 FILE_PATH_BATCH = 2000
+OVERSAMPLE_FACTOR = 20
+OVERSAMPLE_MIN = 1000
 
 # Records per write when the client does not report the server's own limit.
 FALLBACK_WRITE_BATCH = 1000
@@ -409,6 +411,10 @@ class VectorStore:
         the merged result equals a single unbounded query.
         """
         empty = {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
+        if len(file_paths) > FILE_PATH_BATCH:
+            sampled = self._query_oversampled(query_embedding, fetch_count, conds, file_paths)
+            if sampled is not None:
+                return sampled
         rows = []
         for i in range(0, len(file_paths), FILE_PATH_BATCH):
             batch = file_paths[i:i + FILE_PATH_BATCH]
@@ -427,6 +433,54 @@ class VectorStore:
         if not rows:
             return empty
         rows.sort(key=lambda r: r[0])
+        rows = rows[:fetch_count]
+        return {
+            "ids": [[r[1] for r in rows]],
+            "documents": [[r[2] for r in rows]],
+            "metadatas": [[r[3] for r in rows]],
+            "distances": [[r[0] for r in rows]],
+        }
+
+    def _query_oversampled(
+        self,
+        query_embedding,
+        fetch_count: int,
+        conds: list[dict],
+        file_paths: list[str],
+    ) -> Optional[dict]:
+        """Nearest ``fetch_count`` chunks of ``file_paths`` from one wider unfiltered query.
+
+        A large path list costs one ``$in`` query per ``FILE_PATH_BATCH`` paths.
+        When the list covers much of the collection (a folder facet over a big
+        folder), the nearest chunks overall already include ``fetch_count`` of
+        them, so the nearest ``OVERSAMPLE_FACTOR * fetch_count`` chunks are
+        queried once and cut to the allowed paths. That is exactly the batched
+        result: it is used only when it holds ``fetch_count`` allowed chunks, or
+        when the query returned every chunk there is.
+
+        Returns:
+            The result dict, or None when the oversample held too few allowed
+            chunks and the caller must run the batched queries
+        """
+        wanted = max(fetch_count * OVERSAMPLE_FACTOR, OVERSAMPLE_MIN)
+        res = self._collection.query(
+            query_embeddings=[query_embedding],
+            n_results=wanted,
+            where=_all_of(conds),
+            include=["documents", "metadatas", "distances"],
+        )
+        if not res["ids"] or not res["ids"][0]:
+            return None
+        allowed = file_paths if isinstance(file_paths, (set, frozenset)) else set(file_paths)
+        rows = [
+            row for row in zip(
+                res["distances"][0], res["ids"][0], res["documents"][0], res["metadatas"][0]
+            )
+            if (row[3] or {}).get("file_path") in allowed
+        ]
+        exhaustive = len(res["ids"][0]) < wanted
+        if len(rows) < fetch_count and not exhaustive:
+            return None
         rows = rows[:fetch_count]
         return {
             "ids": [[r[1] for r in rows]],
@@ -514,6 +568,11 @@ class VectorStore:
 
         if results["ids"]:
             self._collection.delete(ids=results["ids"])
+
+    def delete_documents(self, file_paths: list[str]) -> None:
+        """Delete all chunks of many documents, ``FILE_PATH_BATCH`` paths per request."""
+        for i in range(0, len(file_paths), FILE_PATH_BATCH):
+            self._collection.delete(where={"file_path": {"$in": file_paths[i:i + FILE_PATH_BATCH]}})
 
     def update_document(
         self,
