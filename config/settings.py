@@ -1683,6 +1683,16 @@ class Settings(BaseSettings):
         """Globs from LIFEOS_VAULT_INDEX_EXCLUDE_GLOBS."""
         return [p.strip() for p in (self.vault_index_exclude_globs_raw or "").split(",") if p.strip()]
 
+    @property
+    def vault_search_ordinary_globs(self) -> list[str]:
+        """Globs from LIFEOS_VAULT_SEARCH_ORDINARY_GLOBS."""
+        return [p.strip() for p in (self.vault_search_ordinary_globs_raw or "").split(",") if p.strip()]
+
+    @property
+    def vault_vector_exclude_globs(self) -> list[str]:
+        """Globs from LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS."""
+        return [p.strip() for p in (self.vault_vector_exclude_globs_raw or "").split(",") if p.strip()]
+
     def is_sync_enabled(self, account: str, service: str) -> bool:
         """Check if sync is enabled for account+service (gmail/calendar)."""
         if account == "work":
@@ -1767,6 +1777,22 @@ class Settings(BaseSettings):
         alias="LIFEOS_VAULT_INDEX_EXCLUDE_GLOBS",
         description="Comma-separated vault-relative globs kept out of the index and out of vault search. "
                     "Files already indexed under them are removed at the next index run.",
+    )
+
+    vault_search_ordinary_globs_raw: str = Field(
+        default="",
+        alias="LIFEOS_VAULT_SEARCH_ORDINARY_GLOBS",
+        description="Comma-separated vault-relative globs of notes that rank as ordinary search results "
+                    "even under a LIFEOS_VAULT_NO_PEOPLE_PATHS folder. They still create no people, "
+                    "links, interactions, or source entities.",
+    )
+
+    vault_vector_exclude_globs_raw: str = Field(
+        default="",
+        alias="LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS",
+        description="Comma-separated vault-relative globs of notes searched by keyword only. They are "
+                    "chunked into the BM25 index but not embedded, and the next index run removes "
+                    "their chunks from the vector store.",
     )
 
     # Fitness

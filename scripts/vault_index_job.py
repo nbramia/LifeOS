@@ -190,7 +190,7 @@ def run_job(dry_run: bool = True, max_files: int | None = None) -> dict:
     to_index, deleted, skipped_large = changes["to_index"], changes["deleted"], changes["skipped_large"]
     _log_skipped_large(skipped_large, max_note_bytes)
 
-    if not to_index and not deleted:
+    if not to_index and not deleted and not changes["vector_purge"]:
         logger.info("Nothing to index")
         return {"status": "nothing_to_do", "files_indexed": 0, "skipped_large": skipped_large}
 

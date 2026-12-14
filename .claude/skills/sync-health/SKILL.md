@@ -259,7 +259,7 @@ Three numbers must roughly align:
 - `chroma_vectors` — vector store population
 - `bm25_chunks` — BM25 population
 
-Expected: `chroma_vectors ≈ bm25_chunks ≈ 5–15× md_files` (chunks per file vary). Severely under-populated (`chroma_vectors < md_files`) → 🔴. Within order of magnitude → ✅.
+Expected: `chroma_vectors ≈ bm25_chunks ≈ 5–15× md_files` (chunks per file vary). With `LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS` set, `bm25_chunks` exceeds `chroma_vectors` by the excluded notes' chunks; that gap is intended. Severely under-populated (`chroma_vectors < md_files`) → 🔴. Within order of magnitude → ✅.
 
 Also inspect the doc_id sample. If any row references a path that doesn't match the current vault path (e.g. `/Users/` on Linux, `/home/` on macOS), flag a 🔴 for stale BM25 entries with the suggested fix: `python scripts/sync_vault_reindex.py --execute --force --clear-bm25`.
 

@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, UploadFile, File
 from pydantic import BaseModel, Field
 
 from api.services.bm25_index import get_bm25_index
-from api.services.bulk_content import bulk_path_matcher
+from api.services.bulk_content import no_people_folder_matcher
 from api.services.bulk_lookup import ListMatch, find_list_matches
 from api.services.meeting_source import fold_legacy_counts, migration_status, normalize_source_type
 from api.services.person_entity import PersonEntity, get_person_entity_store, compute_person_category
@@ -700,7 +700,7 @@ def get_crm_config():
         family_default_selected_ids=_load_family_default_selected_ids(),
         photos_enabled=settings.photos_enabled or settings.photos_thumbnails_available,
         photos_originals_enabled=settings.photos_originals_enabled,
-        list_lookup_enabled=bulk_path_matcher() is not None,
+        list_lookup_enabled=no_people_folder_matcher() is not None,
     )
 
 
@@ -2182,7 +2182,7 @@ def get_person_list_matches(person_id: str, response: Response):
     merged-away id gets no matches, and an install with no bulk folder gets a 409.
     """
     response.headers["Cache-Control"] = "no-store"
-    is_bulk = bulk_path_matcher()
+    is_bulk = no_people_folder_matcher()
     if is_bulk is None:
         raise HTTPException(status_code=409, detail="No bulk-content folder is configured")
     person_store = get_person_entity_store()

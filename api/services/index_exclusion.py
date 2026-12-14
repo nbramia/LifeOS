@@ -51,14 +51,17 @@ def matches_exclude_globs(rel_path: str, globs: Iterable[str]) -> bool:
     return any(p.fullmatch(rel) for p in patterns)
 
 
-def index_exclude_matcher() -> Optional[Callable[[str], bool]]:
+def glob_path_matcher(globs: Iterable[str]) -> Optional[Callable[[str], bool]]:
     """
-    A test for whether a note path or chunk id falls under an excluded glob.
+    A test for whether a note path or chunk id falls under any of ``globs``.
+
+    Args:
+        globs: Vault-relative globs
 
     Returns:
-        The test, or None when ``LIFEOS_VAULT_INDEX_EXCLUDE_GLOBS`` is empty
+        The test, or None when ``globs`` is empty
     """
-    globs = tuple(settings.vault_index_exclude_globs)
+    globs = tuple(globs)
     if not globs:
         return None
     root = Path(settings.vault_path).resolve()
@@ -74,3 +77,23 @@ def index_exclude_matcher() -> Optional[Callable[[str], bool]]:
         return matches_exclude_globs(rel, globs) or matches_exclude_globs(base, globs)
 
     return excluded
+
+
+def index_exclude_matcher() -> Optional[Callable[[str], bool]]:
+    """
+    A test for whether a note path or chunk id falls under an excluded glob.
+
+    Returns:
+        The test, or None when ``LIFEOS_VAULT_INDEX_EXCLUDE_GLOBS`` is empty
+    """
+    return glob_path_matcher(settings.vault_index_exclude_globs)
+
+
+def vector_exclude_matcher() -> Optional[Callable[[str], bool]]:
+    """
+    A test for whether a note path or chunk id is kept out of the vector store.
+
+    Returns:
+        The test, or None when ``LIFEOS_VAULT_VECTOR_EXCLUDE_GLOBS`` is empty
+    """
+    return glob_path_matcher(settings.vault_vector_exclude_globs)
