@@ -619,6 +619,11 @@ class LocalLLMClient:
             # whether to log a warning at "done".
             reasoning_seen = False
             text_emitted = False
+            # Usage can arrive on the finish chunk or in a later chunk with
+            # no choices (Fireworks sends it that way), so the closing events
+            # wait for the end of the stream.
+            usage_data: dict = {}
+            final_reason = ""
             async for line in resp.aiter_lines():
                 if not line.startswith("data: "):
                     continue
@@ -630,7 +635,9 @@ class LocalLLMClient:
                 except json.JSONDecodeError:
                     continue
 
-                choices = chunk.get("choices", [])
+                if isinstance(chunk.get("usage"), dict):
+                    usage_data = chunk["usage"]
+                choices = chunk.get("choices") or []
                 if not choices:
                     continue
                 delta = choices[0].get("delta", {})
@@ -697,16 +704,18 @@ class LocalLLMClient:
                             payload.get("max_tokens", 0),
                         )
 
-                    usage_data = chunk.get("usage", {})
-                    usage = LLMUsage(
-                        input_tokens=usage_data.get("prompt_tokens", 0),
-                        output_tokens=usage_data.get("completion_tokens", 0),
-                        total_tokens=usage_data.get("total_tokens", 0),
-                    )
-                    if tool_calls_acc:
-                        calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
-                        yield {"type": "tool_calls", "calls": calls}
-                    yield {"type": "done", "usage": usage, "finish_reason": finish_reason}
+                    final_reason = finish_reason
+
+            if final_reason:
+                usage = LLMUsage(
+                    input_tokens=usage_data.get("prompt_tokens", 0),
+                    output_tokens=usage_data.get("completion_tokens", 0),
+                    total_tokens=usage_data.get("total_tokens", 0),
+                )
+                if tool_calls_acc:
+                    calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
+                    yield {"type": "tool_calls", "calls": calls}
+                yield {"type": "done", "usage": usage, "finish_reason": final_reason}
 
     def _parse_response(self, data: dict) -> LLMResponse:
         """Parse OpenAI chat completions response into LLMResponse."""
@@ -716,7 +725,7 @@ class LocalLLMClient:
 
         choice = choices[0]
         message = choice.get("message", {})
-        usage_data = data.get("usage", {})
+        usage_data = data.get("usage") or {}
 
         tool_calls = None
         if message.get("tool_calls"):
