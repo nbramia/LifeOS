@@ -204,3 +204,18 @@ def test_writer_upserts_and_prunes_in_one_connection(monkeypatch):
     assert executed[0][0] == day_context.UPSERT_SQL
     assert executed[0][1][:4] == (SUBJECT, date(2026, 11, 10), 7.0, "apple_watch")
     assert executed[1] == (day_context.PRUNE_SQL, (date(2026, 10, 27),))
+
+
+def test_gate_decides_and_fails_open(tmp_path):
+    for code, allowed in ((1, False), (0, True), (3, True)):
+        g = tmp_path / f"gate{code}"
+        g.write_text(f"#!/bin/sh\nexit {code}\n")
+        g.chmod(0o755)
+        assert day_context.db_gate_allows(str(g)) is allowed
+    assert day_context.db_gate_allows(str(tmp_path / "missing")) is True
+
+
+def test_due_every_interval():
+    assert day_context.due(None, 0)
+    assert not day_context.due(1000, 1000 + day_context.INTERVAL_SECONDS - 1)
+    assert day_context.due(1000, 1000 + day_context.INTERVAL_SECONDS)
