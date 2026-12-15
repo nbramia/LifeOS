@@ -13,10 +13,11 @@ subject comes from the Dailies reader connection
 older than 14 days are deleted.
 
 Home's database is a free Neon compute that sleeps when unused, so the loop
-checks every 5 minutes and writes only when homelab's gate
-(`~/Code/homelab/bin/db-awake ramia-home`, `LIFEOS_DB_AWAKE` overrides the
-path) allows it and the last good pass is 30 minutes old: the database is then
-awake anyway (Home, the hourly feed run), and the job never wakes it. A
+checks every minute and writes only when homelab's gate
+(`~/Code/homelab/bin/db-awake ramia-home --piggyback`, `LIFEOS_DB_AWAKE`
+overrides the path) allows it and the last good pass is 30 minutes old: in the
+first minutes after something else wakes it (the hourly feed run) or while
+Nathan is on Home, so the job never wakes it or keeps it awake. A
 missing or failing gate writes on the 30-minute schedule as before.
 
 An unset `LIFEOS_DAY_CONTEXT_DATABASE_URL` disables the job. A missing source
@@ -40,7 +41,7 @@ from config.settings import settings
 logger = logging.getLogger(__name__)
 
 NY = ZoneInfo("America/New_York")
-TICK_SECONDS = 5 * 60
+TICK_SECONDS = 60
 INTERVAL_SECONDS = 30 * 60
 DB_AWAKE = os.environ.get("LIFEOS_DB_AWAKE") or os.path.expanduser("~/Code/homelab/bin/db-awake")
 RETENTION_DAYS = 14
@@ -237,7 +238,7 @@ def db_gate_allows(gate: Optional[str] = None) -> bool:
     if not os.access(gate, os.X_OK):
         return True
     try:
-        return subprocess.run([gate, "ramia-home"], capture_output=True, timeout=15).returncode != 1
+        return subprocess.run([gate, "ramia-home", "--piggyback"], capture_output=True, timeout=15).returncode != 1
     except (OSError, subprocess.SubprocessError):
         return True
 

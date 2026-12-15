@@ -12,10 +12,11 @@ entry unless Nathan saves.
 
 `api/services/day_context.py` runs as a background loop started by the API
 lifespan (`api/main.py`), about every 30 minutes, but only while Home's
-database is awake anyway: it checks every 5 minutes and writes when homelab's
-gate (`~/Code/homelab/bin/db-awake ramia-home`; `LIFEOS_DB_AWAKE` overrides
-the path) allows it and the last good pass is 30 minutes old, so it never
-keeps Home's free Neon database from sleeping. A missing or failing gate
+database is awake anyway: it checks every minute and writes when homelab's
+gate (`~/Code/homelab/bin/db-awake ramia-home --piggyback`; `LIFEOS_DB_AWAKE`
+overrides the path) allows it (the first minutes after the hourly feed run
+wakes the database, or while Nathan is on Home) and the last good pass is 30
+minutes old, so it never keeps Home's free Neon database from sleeping. A missing or failing gate
 writes every 30 minutes as before. Each pass
 covers the Dailies logical day (America/New_York, before 03:00 counts as the
 previous day) and the day before:
