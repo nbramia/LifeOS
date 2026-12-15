@@ -209,7 +209,7 @@ def test_writer_upserts_and_prunes_in_one_connection(monkeypatch):
 def test_gate_decides_and_fails_open(tmp_path):
     for code, allowed in ((1, False), (0, True), (3, True)):
         g = tmp_path / f"gate{code}"
-        g.write_text(f"#!/bin/sh\nexit {code}\n")
+        g.write_text(f"#!/bin/sh\n[ \"$2\" = --piggyback ] || exit 9\nexit {code}\n")
         g.chmod(0o755)
         assert day_context.db_gate_allows(str(g)) is allowed
     assert day_context.db_gate_allows(str(tmp_path / "missing")) is True
