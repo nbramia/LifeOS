@@ -1307,6 +1307,20 @@ class TestRepeatedYield:
         with patch("scripts.run_all_syncs.get_repeated_yield_streak", return_value=1):
             assert _detect_repeated_yield("gmail_work", {"created": 42}) is None
 
+    def test_small_repeated_count_not_flagged(self):
+        """A quiet source adding a couple of genuinely new records a night
+        lands on the same small count by chance; that is not a re-import."""
+        from scripts.run_all_syncs import REPEATED_YIELD_MIN_VALUE, _detect_repeated_yield
+
+        with patch("scripts.run_all_syncs.get_repeated_yield_streak", return_value=5):
+            assert _detect_repeated_yield("calendar_personal", {"created": 2}) is None
+            assert _detect_repeated_yield(
+                "calendar_personal", {"created": REPEATED_YIELD_MIN_VALUE - 1}
+            ) is None
+            assert _detect_repeated_yield(
+                "calendar_personal", {"created": REPEATED_YIELD_MIN_VALUE}
+            ) is not None
+
     def test_db_error_never_raises(self):
         from scripts.run_all_syncs import _detect_repeated_yield
 

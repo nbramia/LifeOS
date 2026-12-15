@@ -1344,20 +1344,26 @@ def _detect_never_yielded(source: str, stats: dict) -> dict | None:
 # sources were frozen, read by the nightly summary as thousands of healthy
 # new records.
 REPEATED_YIELD_MIN_CONSECUTIVE = 3
+# Below this many created records an identical count proves nothing: a quiet
+# source such as a personal calendar adds one or two genuinely new events a
+# night, so the same small number recurs by chance. A stale re-import of a
+# real upstream file produces hundreds or thousands.
+REPEATED_YIELD_MIN_VALUE = 10
 
 
 def _detect_repeated_yield(source: str, stats: dict) -> dict | None:
     """Return info if this run created the exact same non-zero number of new
     records as each of the last few runs — evidence of re-importing an
     unchanged upstream file and reporting it as new, rather than genuine
-    repetition. Only created counts are compared; a source that re-checks the
+    repetition. Counts below ``REPEATED_YIELD_MIN_VALUE`` are never flagged,
+    since small counts repeat by chance. Only created counts are compared; a source that re-checks the
     same population every night reports a constant updated/processed count
     legitimately.
 
     Never raises — a sync_health DB hiccup must not fail the sync itself.
     """
     this_yield = _run_created(stats)
-    if this_yield <= 0:
+    if this_yield < REPEATED_YIELD_MIN_VALUE:
         return None
     try:
         # +1 for the run in flight: it isn't recorded yet, so the stored
