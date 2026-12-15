@@ -1,6 +1,6 @@
 """Day-context job: assembles Dailies suggestions and writes them to Home.
 
-Every 30 minutes, for the Dailies logical day (America/New_York, before 03:00
+About every 30 minutes, for the Dailies logical day (America/New_York, before 03:00
 counts as the previous day) and the day before, it gathers
 
 - sleep hours from the fitness store (the night he woke up from),
@@ -12,6 +12,13 @@ subject comes from the Dailies reader connection
 (`LIFEOS_DAILIES_DATABASE_URL`) and must be exactly one distinct value. Rows
 older than 14 days are deleted.
 
+Home's database is a free Neon compute that sleeps when unused, so the loop
+checks every 5 minutes and writes only when homelab's gate
+(`~/Code/homelab/bin/db-awake ramia-home`, `LIFEOS_DB_AWAKE` overrides the
+path) allows it and the last good pass is 30 minutes old: the database is then
+awake anyway (Home, the hourly feed run), and the job never wakes it. A
+missing or failing gate writes on the 30-minute schedule as before.
+
 An unset `LIFEOS_DAY_CONTEXT_DATABASE_URL` disables the job. A missing source
 leaves that field null or empty. Failures log a fixed category only, never
 sleep, signal or entry content, and never propagate to the caller.
@@ -20,6 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import subprocess
+import time
 from datetime import date, datetime, timedelta
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
@@ -30,7 +40,9 @@ from config.settings import settings
 logger = logging.getLogger(__name__)
 
 NY = ZoneInfo("America/New_York")
-TICK_SECONDS = 30 * 60
+TICK_SECONDS = 5 * 60
+INTERVAL_SECONDS = 30 * 60
+DB_AWAKE = os.environ.get("LIFEOS_DB_AWAKE") or os.path.expanduser("~/Code/homelab/bin/db-awake")
 RETENTION_DAYS = 14
 DAY_STARTS_AT_HOUR = 3
 MIN_CONFIDENCE = 0.8
@@ -219,10 +231,29 @@ def run_once(
     return {"status": "ok", "written": len(rows)}
 
 
+def db_gate_allows(gate: Optional[str] = None) -> bool:
+    """False only when the db-awake gate says to leave Home's database alone."""
+    gate = gate or DB_AWAKE
+    if not os.access(gate, os.X_OK):
+        return True
+    try:
+        return subprocess.run([gate, "ramia-home"], capture_output=True, timeout=15).returncode != 1
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+def due(last_ok: Optional[float], now: float) -> bool:
+    return last_ok is None or now - last_ok >= INTERVAL_SECONDS
+
+
 async def _loop() -> None:
+    last_ok: Optional[float] = None
     while True:
         try:
-            await asyncio.to_thread(run_once)
+            if due(last_ok, time.monotonic()) and await asyncio.to_thread(db_gate_allows):
+                result = await asyncio.to_thread(run_once)
+                if result.get("status") in ("ok", "disabled"):
+                    last_ok = time.monotonic()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — the loop must never die
@@ -239,7 +270,7 @@ def start() -> None:
     if _task is not None and not _task.done():
         return
     _task = asyncio.get_event_loop().create_task(_loop(), name="day_context")
-    logger.info("Day context job started (every %d min)", TICK_SECONDS // 60)
+    logger.info("Day context job started (every %d min when Home's database is awake)", INTERVAL_SECONDS // 60)
 
 
 def stop() -> None:
