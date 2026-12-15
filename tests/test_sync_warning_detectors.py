@@ -85,9 +85,9 @@ class TestRepeatedYieldCountsOnlyCreated:
         from scripts.run_all_syncs import _detect_repeated_yield
 
         with patch("scripts.run_all_syncs.get_repeated_yield_streak", return_value=2):
-            info = _detect_repeated_yield("src", {field: 7})
+            info = _detect_repeated_yield("src", {field: 42})
 
-        assert info == {"repeated_value": 7, "consecutive_runs": 3}
+        assert info == {"repeated_value": 42, "consecutive_runs": 3}
 
     def test_run_created_takes_largest_created_field_not_updates(self):
         from scripts.run_all_syncs import _run_created
