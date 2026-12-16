@@ -12,7 +12,7 @@
 #
 # Measurement: the memory the GPU can allocate, read from AMDGPU sysfs (works
 # without rocm-smi). Dedicated VRAM (mem_info_vram_*) always counts. On a
-# unified-memory APU (a KFD topology node with both GPU SIMDs and CPU cores, or
+# unified-memory APU (a KFD GPU node with CPU cores or local_mem_size 0, or
 # LIFEOS_GPU_UNIFIED_MEMORY=1) the GPU also draws from system RAM through GTT
 # (mem_info_gtt_*): used = vram_used + gtt_used, and available = vram_free +
 # min(gtt_free, MemAvailable), so CPU workloads eating RAM raise the percentage.
@@ -361,8 +361,9 @@ fi
 # of RAM), counts as available. PCT = used / (used + available), so CPU
 # workloads eating RAM raise it too.
 #
-# An APU is a KFD topology node with both GPU SIMDs and CPU cores;
-# LIFEOS_GPU_UNIFIED_MEMORY=1/0 overrides detection. A discrete card (which
+# An APU is a KFD GPU node (simd_count > 0) that also has CPU cores or reports
+# local_mem_size 0 (the GPU and CPU are separate nodes on current kernels; a
+# discrete card reports its VRAM size). LIFEOS_GPU_UNIFIED_MEMORY=1/0 overrides detection. A discrete card (which
 # also exposes GTT files) or an undetectable topology is measured on VRAM alone.
 KFD_TOPOLOGY_DIR="${LIFEOS_KFD_TOPOLOGY_DIR:-/sys/class/kfd/kfd/topology/nodes}"
 MEMINFO_FILE="${LIFEOS_MEMINFO_FILE:-/proc/meminfo}"
@@ -380,12 +381,14 @@ is_unified_memory() {
         1|true|yes) return 0 ;;
         0|false|no) return 1 ;;
     esac
-    local props simd cores
+    local props simd cores lmem
     for props in "$KFD_TOPOLOGY_DIR"/*/properties; do
         [ -f "$props" ] || continue
         simd=$(awk '$1 == "simd_count" {print $2}' "$props")
         cores=$(awk '$1 == "cpu_cores_count" {print $2}' "$props")
-        if [[ "$simd" =~ ^[0-9]+$ && "$cores" =~ ^[0-9]+$ ]] && [ "$simd" -gt 0 ] && [ "$cores" -gt 0 ]; then
+        lmem=$(awk '$1 == "local_mem_size" {print $2}' "$props")
+        if [[ "$simd" =~ ^[0-9]+$ && "$cores" =~ ^[0-9]+$ ]] && [ "$simd" -gt 0 ] \
+            && { [ "$cores" -gt 0 ] || [ "${lmem:-}" = "0" ]; }; then
             return 0
         fi
     done

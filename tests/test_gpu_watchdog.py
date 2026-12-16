@@ -400,7 +400,7 @@ def test_discrete_gpu_with_gtt_files_alerts_on_full_vram(sandbox, tmp_path):
     """A discrete card also exposes idle GTT counters; they must not mask full VRAM."""
     topo = tmp_path / "topology" / "1"
     topo.mkdir(parents=True)
-    (topo / "properties").write_text("cpu_cores_count 0\nsimd_count 96\n")
+    (topo / "properties").write_text("cpu_cores_count 0\nsimd_count 96\nlocal_mem_size 25769803776\n")
     result = sandbox.tick_pool(
         (23 * GIB, 24 * GIB), (1 * GIB, 64 * GIB),
         unified="", extra_env={"LIFEOS_KFD_TOPOLOGY_DIR": str(tmp_path / "topology")},
@@ -409,13 +409,18 @@ def test_discrete_gpu_with_gtt_files_alerts_on_full_vram(sandbox, tmp_path):
     assert "GPU memory at 95% (23.0 / 24.0 GB)" in sandbox.actions_file.read_text()
 
 
-def test_apu_topology_counts_gtt(sandbox, tmp_path):
-    topo = tmp_path / "topology" / "1"
-    topo.mkdir(parents=True)
-    (topo / "properties").write_text("cpu_cores_count 0\nsimd_count 0\n")
-    topo2 = tmp_path / "topology" / "2"
-    topo2.mkdir()
-    (topo2 / "properties").write_text("cpu_cores_count 16\nsimd_count 80\n")
+@pytest.mark.parametrize(
+    "nodes",
+    [
+        ["cpu_cores_count 32\nsimd_count 0\nlocal_mem_size 0\n", "cpu_cores_count 0\nsimd_count 80\nlocal_mem_size 0\n"],
+        ["cpu_cores_count 16\nsimd_count 80\nlocal_mem_size 1073741824\n"],
+    ],
+)
+def test_apu_topology_counts_gtt(sandbox, tmp_path, nodes):
+    for i, props in enumerate(nodes):
+        node = tmp_path / "topology" / str(i)
+        node.mkdir(parents=True)
+        (node / "properties").write_text(props)
     result = sandbox.tick_pool(
         (int(0.9 * GIB), 1 * GIB), (30 * GIB, 96 * GIB),
         unified="", extra_env={"LIFEOS_KFD_TOPOLOGY_DIR": str(tmp_path / "topology")},

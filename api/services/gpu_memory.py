@@ -45,9 +45,11 @@ def _meminfo_available_kb(meminfo_path: Path) -> int | None:
 def is_unified_memory_gpu(topology_dir: Path = KFD_TOPOLOGY_NODES) -> bool:
     """True when the GPU shares system RAM (an APU), so GTT counts toward its memory.
 
-    LIFEOS_GPU_UNIFIED_MEMORY=1/0 overrides detection. Otherwise a KFD topology
-    node with both GPU SIMDs and CPU cores marks an APU; a discrete card, or an
-    unreadable topology, is not unified.
+    LIFEOS_GPU_UNIFIED_MEMORY=1/0 overrides detection. Otherwise a KFD GPU node
+    (simd_count > 0) marks an APU when it also has CPU cores (one combined
+    node) or reports no local memory (local_mem_size 0, the GPU and CPU being
+    separate nodes). A discrete card reports its VRAM size in local_mem_size;
+    an unreadable topology is not unified.
     """
     override = os.environ.get("LIFEOS_GPU_UNIFIED_MEMORY", "").strip().lower()
     if override in ("1", "true", "yes"):
@@ -60,7 +62,9 @@ def is_unified_memory_gpu(topology_dir: Path = KFD_TOPOLOGY_NODES) -> bool:
             for line in (node / "properties").read_text().splitlines():
                 key, _, value = line.partition(" ")
                 props[key] = value
-            if int(props.get("simd_count", 0)) > 0 and int(props.get("cpu_cores_count", 0)) > 0:
+            if int(props.get("simd_count", 0)) > 0 and (
+                int(props.get("cpu_cores_count", 0)) > 0 or int(props.get("local_mem_size", 1)) == 0
+            ):
                 return True
     except Exception:
         pass

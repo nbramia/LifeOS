@@ -23,11 +23,15 @@ def _no_override(monkeypatch):
     monkeypatch.delenv("LIFEOS_GPU_UNIFIED_MEMORY", raising=False)
 
 
-def _topology(tmp_path, simd, cores):
-    node = tmp_path / "topology" / "1"
-    node.mkdir(parents=True, exist_ok=True)
-    (node / "properties").write_text(f"cpu_cores_count {cores}\nsimd_count {simd}\n")
-    return tmp_path / "topology"
+def _topology(tmp_path, simd, cores, local_mem=0):
+    """simd/cores > 0 with cores > 0 is the combined node; cores == 0 splits CPU and GPU nodes."""
+    root = tmp_path / "topology"
+    root.mkdir(exist_ok=True)
+    nodes = [(cores, simd, local_mem)] if cores > 0 or simd == 0 else [(32, 0, 0), (0, simd, local_mem)]
+    for i, (c, sd, lm) in enumerate(nodes):
+        (root / str(i)).mkdir(exist_ok=True)
+        (root / str(i) / "properties").write_text(f"cpu_cores_count {c}\nsimd_count {sd}\nlocal_mem_size {lm}\n")
+    return root
 
 
 def _meminfo(tmp_path, available_kb):
@@ -36,9 +40,9 @@ def _meminfo(tmp_path, available_kb):
     return path
 
 
-def _get(tmp_path, root, available_kb, simd=80, cores=16, **kw):
+def _get(tmp_path, root, available_kb, simd=80, cores=0, local_mem=0, **kw):
     return get_available_gpu_memory_mb(
-        root, _meminfo(tmp_path, available_kb), _topology(tmp_path, simd, cores), **kw
+        root, _meminfo(tmp_path, available_kb), _topology(tmp_path, simd, cores, local_mem), **kw
     )
 
 
@@ -71,13 +75,18 @@ def test_host_reserve_is_configurable_and_floors_at_zero(tmp_path):
 
 def test_unreadable_meminfo_uses_gtt_free(tmp_path):
     root = _card(tmp_path, vram_total=1 * GIB, vram_used=1 * GIB, gtt_total=96 * GIB, gtt_used=30 * GIB)
-    got = get_available_gpu_memory_mb(root, tmp_path / "missing", _topology(tmp_path, 80, 16))
+    got = get_available_gpu_memory_mb(root, tmp_path / "missing", _topology(tmp_path, 80, 0))
     assert got == 66 * 1024
+
+
+def test_combined_node_apu_counts_gtt(tmp_path):
+    root = _card(tmp_path, vram_total=1 * GIB, vram_used=1 * GIB, gtt_total=96 * GIB, gtt_used=0)
+    assert _get(tmp_path, root, 100 * GIB // 1024, simd=80, cores=16, local_mem=1 * GIB) == 96 * 1024
 
 
 def test_discrete_gpu_ignores_gtt(tmp_path):
     root = _card(tmp_path, vram_total=24 * GIB, vram_used=23 * GIB, gtt_total=64 * GIB, gtt_used=0)
-    assert _get(tmp_path, root, 100 * GIB // 1024, simd=96, cores=0) == 1024
+    assert _get(tmp_path, root, 100 * GIB // 1024, simd=96, cores=0, local_mem=24 * GIB) == 1024
 
 
 def test_override_env(tmp_path, monkeypatch):
