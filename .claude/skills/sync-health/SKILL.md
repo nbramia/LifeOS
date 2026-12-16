@@ -86,7 +86,7 @@ print(f'chroma_vectors={chroma_count}')
 
 !`echo "lifeos-llm.service: $(systemctl is-active lifeos-llm.service 2>/dev/null || echo 'absent')"; echo "ollama.service:     $(systemctl is-active ollama.service 2>/dev/null || echo 'absent')"; echo "lifeos-llm enabled: $(systemctl is-enabled lifeos-llm.service 2>/dev/null || echo 'absent')"; echo "ollama enabled:     $(systemctl is-enabled ollama.service 2>/dev/null || echo 'absent')"`
 
-### VRAM usage (AMDGPU sysfs — primary source) + rocm-smi attribution
+### GPU memory usage (AMDGPU sysfs — primary source) + rocm-smi attribution
 
 !`~/.venvs/lifeos/bin/python -c "
 import subprocess
@@ -99,8 +99,15 @@ for d in sorted(Path('/sys/class/drm').glob('card*/device')):
         try:
             u = int(u_p.read_text().strip())
             t = int(t_p.read_text().strip())
+            # Unified pool: dedicated VRAM plus GTT (system RAM the GPU maps).
+            for suffix in ('used', 'total'):
+                g = d / f'mem_info_gtt_{suffix}'
+                if g.exists():
+                    v = int(g.read_text().strip())
+                    if suffix == 'used': u += v
+                    else: t += v
             if t > 0:
-                print(f'VRAM: {u/GB:.1f} / {t/GB:.1f} GB ({u*100//t}%)')
+                print(f'GPU memory: {u/GB:.1f} / {t/GB:.1f} GB ({u*100//t}%)')
         except Exception:
             pass
         break

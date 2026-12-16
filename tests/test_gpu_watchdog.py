@@ -92,6 +92,9 @@ def sandbox(tmp_path):
             """Run one watchdog invocation at ``pct``% VRAM; return CompletedProcess."""
             (card_dir / "mem_info_vram_total").write_text("100")
             (card_dir / "mem_info_vram_used").write_text(str(pct))
+            return self.tick_env(extra_env, fake_sudo_rc, fake_llm_active)
+
+        def tick_env(self, extra_env=None, fake_sudo_rc="0", fake_llm_active="1"):
             env = {
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "LIFEOS_VRAM_STATE_DIR": str(state_dir),
@@ -113,6 +116,16 @@ def sandbox(tmp_path):
             return subprocess.run(
                 ["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30
             )
+
+        def tick_pool(self, vram, gtt, *, extra_env=None):
+            """Run one tick with explicit byte values; gtt is (used, total) or None."""
+            (card_dir / "mem_info_vram_used").write_text(str(vram[0]))
+            (card_dir / "mem_info_vram_total").write_text(str(vram[1]))
+            if gtt:
+                (card_dir / "mem_info_gtt_used").write_text(str(gtt[0]))
+                (card_dir / "mem_info_gtt_total").write_text(str(gtt[1]))
+            result = self.tick_env(extra_env)
+            return result
 
         def actions(self):
             if not actions_file.exists():
@@ -327,3 +340,39 @@ def test_failed_hang_send_retries_on_next_tick(sandbox, tmp_path):
     sandbox.tick(10, extra_env={**env, "FAKE_CURL_FAIL": "1"})
     sandbox.tick(10, extra_env=env)
     assert sandbox.actions_file.read_text().count("LifeOS GPU Hang") == 1
+
+
+GIB = 1024**3
+
+
+def _telegram_texts(sandbox):
+    return [a for a in sandbox.actions() if a.startswith("curl ")]
+
+
+def test_gtt_pool_mostly_free_does_not_alert(sandbox):
+    """Dedicated VRAM nearly full but the GTT pool mostly free: no alert, no strikes."""
+    result = sandbox.tick_pool((int(0.9 * GIB), 1 * GIB), (30 * GIB, 96 * GIB))
+    assert result.returncode == 0
+    assert _telegram_texts(sandbox) == []
+    assert _stops(sandbox.actions()) == []
+    assert not sandbox.strikes.exists()
+
+
+def test_gtt_pool_saturated_alerts_with_pool_numbers(sandbox):
+    """Pool at/above the threshold alerts, worded as GPU memory with pool totals."""
+    result = sandbox.tick_pool((1 * GIB, 1 * GIB), (80 * GIB, 96 * GIB))
+    assert result.returncode == 0
+    sent = "\n".join(sandbox.actions_file.read_text().splitlines())
+    assert "GPU memory at 83% (81.0 / 97.0 GB)" in sent
+    assert "VRAM" not in sent
+    stamp = sandbox.state_dir / "gpu-watchdog-alert.stamp"
+    assert stamp.exists()
+    log = (sandbox.state_dir / "gpu-watchdog.log").read_text()
+    assert "GPU memory SATURATED: 83% (81.0/97.0 GB)" in log
+
+
+def test_gtt_pool_recovery_message_is_gpu_memory(sandbox):
+    sandbox.tick_pool((1 * GIB, 1 * GIB), (80 * GIB, 96 * GIB))
+    sandbox.tick_pool((int(0.9 * GIB), 1 * GIB), (30 * GIB, 96 * GIB))
+    log = (sandbox.state_dir / "gpu-watchdog.log").read_text()
+    assert "GPU memory recovered to 31% (30.9/97.0 GB)" in log

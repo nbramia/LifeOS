@@ -20,18 +20,55 @@ EMBEDDING_MEMORY_THRESHOLD_MB = int(os.environ.get("LIFEOS_EMBEDDING_MEMORY_THRE
 EMBEDDING_RAM_THRESHOLD_MB = 4_000
 
 
-def get_available_gpu_memory_mb() -> int | None:
-    """Get available GPU memory in MB from AMDGPU sysfs, or None if unavailable."""
+DRM_SYSFS_ROOT = Path("/sys/class/drm")
+MEMINFO_PATH = Path("/proc/meminfo")
+
+
+def _read_int(path: Path) -> int | None:
     try:
-        # AMDGPU exposes VRAM info via sysfs
-        for card_dir in Path("/sys/class/drm").iterdir():
-            vram_total = card_dir / "device" / "mem_info_vram_total"
-            vram_used = card_dir / "device" / "mem_info_vram_used"
-            if vram_total.exists() and vram_used.exists():
-                total = int(vram_total.read_text().strip())
-                used = int(vram_used.read_text().strip())
-                return (total - used) // (1024 * 1024)
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def get_available_gpu_memory_mb(
+    drm_root: Path = DRM_SYSFS_ROOT, meminfo_path: Path = MEMINFO_PATH
+) -> int | None:
+    """Get memory the GPU can still allocate, in MB, from AMDGPU sysfs, or None.
+
+    Free dedicated VRAM plus free GTT. On an APU the GPU draws most of its
+    memory from system RAM through GTT, so the GTT part is capped by the
+    system's MemAvailable (GTT pages come out of RAM); when MemAvailable cannot
+    be read, the GTT free value stands. A card without GTT files counts GTT as 0.
+    """
+    try:
+        for card_dir in drm_root.iterdir():
+            device = card_dir / "device"
+            vram_total = _read_int(device / "mem_info_vram_total")
+            vram_used = _read_int(device / "mem_info_vram_used")
+            if vram_total is None or vram_used is None:
+                continue
+            free = vram_total - vram_used
+            gtt_total = _read_int(device / "mem_info_gtt_total")
+            gtt_used = _read_int(device / "mem_info_gtt_used")
+            if gtt_total is not None and gtt_used is not None:
+                gtt_free = gtt_total - gtt_used
+                ram_kb = _meminfo_available_kb(meminfo_path)
+                if ram_kb is not None:
+                    gtt_free = min(gtt_free, ram_kb * 1024)
+                free += gtt_free
+            return free // (1024 * 1024)
     except Exception:
+        pass
+    return None
+
+
+def _meminfo_available_kb(meminfo_path: Path) -> int | None:
+    try:
+        for line in meminfo_path.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
         pass
     return None
 
