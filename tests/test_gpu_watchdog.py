@@ -568,3 +568,100 @@ def test_hang_alert_with_many_matching_lines_survives_sigpipe(sandbox, tmp_path)
     result = sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, log))
     assert result.returncode == 0, result.stderr
     assert '"ring gfx_0.0.0 timeout" (20000 line(s))' in sandbox.actions_file.read_text()
+
+
+def test_alert_lists_top_consumers_from_drm_fdinfo(sandbox, tmp_path):
+    """Vulkan users are invisible to rocm-smi; the alert reads DRM fdinfo instead.
+
+    Two fds sharing one drm-client-id must count once, and vram + gtt are summed.
+    """
+    proc_root = tmp_path / "fakeproc"
+    gib = 1024 * 1024  # KiB per GiB
+
+    def fd(pid, name, client, vram, gtt):
+        d = proc_root / pid / "fdinfo"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(
+            f"pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t{client}\n"
+            f"drm-memory-vram:\t{vram} KiB\ndrm-memory-gtt:\t{gtt} KiB\n"
+        )
+
+    (proc_root / "100").mkdir(parents=True)
+    (proc_root / "100" / "comm").write_text("small-proc\n")
+    fd("100", "5", 7, 1 * gib, 0)
+    (proc_root / "200").mkdir(parents=True)
+    (proc_root / "200" / "comm").write_text("llama-server\n")
+    fd("200", "5", 9, 0, 40 * gib)
+    fd("200", "6", 9, 0, 40 * gib)  # same client id: must not double count
+    fd("200", "7", 11, 10 * gib, 0)  # second client: adds 10 GB
+    (proc_root / "300").mkdir(parents=True)  # no DRM fds
+    (proc_root / "300" / "comm").write_text("bash\n")
+
+    result = sandbox.tick(85, extra_env={"LIFEOS_PROC_ROOT": str(proc_root)})
+    assert result.returncode == 0
+    curl = sandbox.actions_file.read_text()  # the alert text spans several lines
+    big = "PID 200 (llama-server): 50.0 GB"
+    small = "PID 100 (small-proc): 1.0 GB"
+    assert big in curl and small in curl
+    assert curl.index(big) < curl.index(small)
+    assert "PID 300" not in curl
+
+
+def _fd(proc_root, pid, name, text, comm=b"proc\n"):
+    d = proc_root / str(pid) / "fdinfo"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_text(text)
+    (proc_root / str(pid) / "comm").write_bytes(comm)
+
+
+def _alert(sandbox, proc_root, extra=None):
+    env = {"LIFEOS_PROC_ROOT": str(proc_root)}
+    env.update(extra or {})
+    assert sandbox.tick(85, extra_env=env).returncode == 0
+    return sandbox.actions_file.read_text()
+
+
+def test_shared_client_counts_for_lowest_pid_only(sandbox, tmp_path):
+    root = tmp_path / "p1"
+    body = "drm-pdev:\t0000:c5:00.0\ndrm-client-id:\t5\ndrm-memory-gtt:\t{} KiB\n"
+    _fd(root, 50, "3", body.format(2 * 1024 * 1024), b"parent\n")
+    _fd(root, 60, "3", body.format(2 * 1024 * 1024), b"child\n")  # inherited fd
+    out = _alert(sandbox, root)
+    assert "PID 50 (parent): 2.0 GB" in out
+    assert "PID 60" not in out
+
+
+def test_same_client_id_on_different_devices_are_distinct(sandbox, tmp_path):
+    root = tmp_path / "p2"
+    _fd(root, 50, "3", "drm-pdev:\tA\ndrm-client-id:\t5\ndrm-memory-gtt:\t1048576 KiB\n")
+    _fd(root, 60, "3", "drm-pdev:\tB\ndrm-client-id:\t5\ndrm-memory-gtt:\t1048576 KiB\n")
+    out = _alert(sandbox, root)
+    assert "PID 50 (proc): 1.0 GB" in out and "PID 60 (proc): 1.0 GB" in out
+
+
+def test_units_resident_preference_and_total_ignored(sandbox, tmp_path):
+    root = tmp_path / "p3"
+    # mixed units: 1 GiB vram (MiB) + 512 MiB gtt (bytes) = 1.5 GB
+    _fd(root, 10, "3", "drm-client-id:\t1\ndrm-memory-vram:\t1024 MiB\ndrm-memory-gtt:\t536870912\n")
+    # resident-only: 3 GiB
+    _fd(root, 20, "3", "drm-client-id:\t2\ndrm-resident-gtt:\t3 GiB\n")
+    # both keys: resident (2 GiB) wins over memory (9 GiB), total ignored (50 GiB)
+    _fd(root, 30, "3", "drm-client-id:\t3\ndrm-resident-vram:\t2 GiB\ndrm-memory-vram:\t9 GiB\ndrm-total-vram:\t50 GiB\n")
+    out = _alert(sandbox, root)
+    assert out.index("PID 20 (proc): 3.0 GB") < out.index("PID 30 (proc): 2.0 GB") < out.index("PID 10 (proc): 1.5 GB")
+
+
+def test_invalid_utf8_comm_does_not_empty_the_list(sandbox, tmp_path):
+    root = tmp_path / "p4"
+    _fd(root, 10, "3", "drm-client-id:\t1\ndrm-memory-gtt:\t1048576 KiB\n", comm=b"bad\xff\xfename\n")
+    _fd(root, 20, "3", "drm-client-id:\t2\ndrm-memory-gtt:\t2097152 KiB\n", comm=b"good\n")
+    out = _alert(sandbox, root)
+    assert "PID 20 (good): 2.0 GB" in out and "PID 10 (bad" in out
+
+
+def test_slow_drm_scan_times_out_and_falls_back_to_ps(sandbox, tmp_path):
+    shim = tmp_path / "bin" / "python3"
+    shim.write_text("#!/usr/bin/env bash\n[ \"$1\" = - ] && exec sleep 30\nexit 0\n")
+    shim.chmod(0o755)
+    out = _alert(sandbox, tmp_path / "p5", {"LIFEOS_DRM_SCAN_TIMEOUT": "1"})
+    assert "RSS" in out

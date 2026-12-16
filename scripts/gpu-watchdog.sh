@@ -25,7 +25,8 @@
 # Behaviour:
 #   - Alerts via Telegram when pool usage > THRESHOLD_PCT (default 80%)
 #   - Rate-limits alerts to one per COOLDOWN_MIN (default 60 min)
-#   - When rocm-smi is present, includes top per-PID consumers in the alert
+#   - Includes the top per-PID consumers (from /proc/<pid>/fdinfo DRM
+#     accounting, any API; rocm-smi, then ps RSS, as fallbacks) in the alert
 #   - Posts a recovery message when usage drops back below the threshold
 #   - ACTIVE RECLAIM: when usage stays >= RECLAIM_PCT (default 92%) for
 #     RECLAIM_STRIKES consecutive ticks, stops the local LLM service to free
@@ -543,10 +544,64 @@ fi
 
 log "GPU memory SATURATED: ${PCT}% (${USED_GB}/${TOTAL_GB} GB)"
 
-# Try to attribute usage via rocm-smi. Failures are fine — we still alert,
-# just without the per-process breakdown.
+# Attribute usage from the kernel's per-process DRM accounting
+# (/proc/<pid>/fdinfo/*), which covers every API (Vulkan, ROCm, OpenGL). Each
+# drm-client-id counts once per process; vram + gtt are summed per process.
+# rocm-smi only sees ROCm/KFD processes, so it is a fallback for when fdinfo
+# yields nothing. Failures are fine: we still alert, just without the breakdown.
+drm_consumers() {
+    LIFEOS_PROC_ROOT="$PROC_ROOT" timeout "${LIFEOS_DRM_SCAN_TIMEOUT:-10}" python3 - <<'PYEOF'
+import glob, os, re
+root = os.environ.get("LIFEOS_PROC_ROOT", "/proc")
+UNITS = {"": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
+
+def read(path):
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8", "replace")
+
+def region_bytes(text, region):
+    # Prefer drm-resident-<region>, fall back to drm-memory-<region>; drm-total-* is ignored.
+    for key in ("drm-resident-", "drm-memory-"):
+        m = re.search(r"^" + key + region + r":\s*(\d+)\s*(KiB|MiB|GiB)?", text, re.M)
+        if m:
+            return int(m.group(1)) * UNITS[m.group(2) or ""]
+    return 0
+
+rows = []
+seen = set()  # (drm-pdev, drm-client-id) across the whole scan: lowest PID owns a shared client
+for pid in sorted((p for p in os.listdir(root) if p.isdigit()), key=int):
+    total = 0
+    for f in glob.glob(f"{root}/{pid}/fdinfo/*"):
+        try:
+            t = read(f)
+        except OSError:
+            continue
+        m = re.search(r"^drm-client-id:\s*(\d+)", t, re.M)
+        if not m:
+            continue
+        pdev = re.search(r"^drm-pdev:\s*(\S+)", t, re.M)
+        key = (pdev.group(1) if pdev else "", m.group(1))
+        if key in seen:
+            continue
+        seen.add(key)
+        total += region_bytes(t, "vram") + region_bytes(t, "gtt")
+    if total > 0:
+        try:
+            comm = read(f"{root}/{pid}/comm").strip()
+        except OSError:
+            comm = "?"
+        rows.append((total, pid, comm))
+for total, pid, comm in sorted(rows, reverse=True)[:5]:
+    print(f"  \u2022 PID {pid} ({comm}): {total / 1024**3:.1f} GB")
+PYEOF
+}
+
 CONSUMERS=""
-if command -v rocm-smi > /dev/null 2>&1; then
+if command -v python3 > /dev/null 2>&1; then
+    CONSUMERS=$(drm_consumers 2>/dev/null || true)
+fi
+
+if [ -z "$CONSUMERS" ] && command -v rocm-smi > /dev/null 2>&1; then
     CONSUMERS=$(rocm-smi --showpids 2>/dev/null \
         | awk '/^[0-9]+/ {gb=$4/1024/1024/1024; printf "  • PID %s (%s): %.1f GB\n", $1, $2, gb}' \
         | sort -t: -k2 -nr | head -5 || true)
