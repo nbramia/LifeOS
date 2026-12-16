@@ -22,6 +22,7 @@ EMBEDDING_RAM_THRESHOLD_MB = 4_000
 
 DRM_SYSFS_ROOT = Path("/sys/class/drm")
 MEMINFO_PATH = Path("/proc/meminfo")
+KFD_TOPOLOGY_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
 
 
 def _read_int(path: Path) -> int | None:
@@ -31,15 +32,55 @@ def _read_int(path: Path) -> int | None:
         return None
 
 
+def _meminfo_available_kb(meminfo_path: Path) -> int | None:
+    try:
+        for line in meminfo_path.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def is_unified_memory_gpu(topology_dir: Path = KFD_TOPOLOGY_NODES) -> bool:
+    """True when the GPU shares system RAM (an APU), so GTT counts toward its memory.
+
+    LIFEOS_GPU_UNIFIED_MEMORY=1/0 overrides detection. Otherwise a KFD topology
+    node with both GPU SIMDs and CPU cores marks an APU; a discrete card, or an
+    unreadable topology, is not unified.
+    """
+    override = os.environ.get("LIFEOS_GPU_UNIFIED_MEMORY", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    try:
+        for node in topology_dir.iterdir():
+            props = {}
+            for line in (node / "properties").read_text().splitlines():
+                key, _, value = line.partition(" ")
+                props[key] = value
+            if int(props.get("simd_count", 0)) > 0 and int(props.get("cpu_cores_count", 0)) > 0:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def get_available_gpu_memory_mb(
-    drm_root: Path = DRM_SYSFS_ROOT, meminfo_path: Path = MEMINFO_PATH
+    drm_root: Path = DRM_SYSFS_ROOT,
+    meminfo_path: Path = MEMINFO_PATH,
+    topology_dir: Path = KFD_TOPOLOGY_NODES,
+    host_reserve_mb: int = EMBEDDING_RAM_THRESHOLD_MB,
 ) -> int | None:
     """Get memory the GPU can still allocate, in MB, from AMDGPU sysfs, or None.
 
-    Free dedicated VRAM plus free GTT. On an APU the GPU draws most of its
-    memory from system RAM through GTT, so the GTT part is capped by the
-    system's MemAvailable (GTT pages come out of RAM); when MemAvailable cannot
-    be read, the GTT free value stands. A card without GTT files counts GTT as 0.
+    Free dedicated VRAM, plus on a unified-memory APU the free GTT. GTT pages
+    come out of system RAM, so the GTT part is capped by MemAvailable less
+    ``host_reserve_mb`` kept for the host (the embedding RAM threshold); when
+    MemAvailable cannot be read the free GTT stands. A discrete GPU counts VRAM
+    only. Returns None when the readings are unavailable, including a GTT
+    counter that exists on an APU but cannot be read.
     """
     try:
         for card_dir in drm_root.iterdir():
@@ -48,27 +89,19 @@ def get_available_gpu_memory_mb(
             vram_used = _read_int(device / "mem_info_vram_used")
             if vram_total is None or vram_used is None:
                 continue
-            free = vram_total - vram_used
-            gtt_total = _read_int(device / "mem_info_gtt_total")
-            gtt_used = _read_int(device / "mem_info_gtt_used")
-            if gtt_total is not None and gtt_used is not None:
-                gtt_free = gtt_total - gtt_used
+            free = max(0, vram_total - vram_used)
+            gtt_files = (device / "mem_info_gtt_total", device / "mem_info_gtt_used")
+            if any(f.exists() for f in gtt_files) and is_unified_memory_gpu(topology_dir):
+                gtt_total, gtt_used = (_read_int(f) for f in gtt_files)
+                if gtt_total is None or gtt_used is None:
+                    return None
+                gtt_free = max(0, gtt_total - gtt_used)
                 ram_kb = _meminfo_available_kb(meminfo_path)
                 if ram_kb is not None:
-                    gtt_free = min(gtt_free, ram_kb * 1024)
+                    gtt_free = min(gtt_free, max(0, ram_kb * 1024 - host_reserve_mb * 1024 * 1024))
                 free += gtt_free
             return free // (1024 * 1024)
     except Exception:
-        pass
-    return None
-
-
-def _meminfo_available_kb(meminfo_path: Path) -> int | None:
-    try:
-        for line in meminfo_path.read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
         pass
     return None
 

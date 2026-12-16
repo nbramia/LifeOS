@@ -99,8 +99,12 @@ for d in sorted(Path('/sys/class/drm').glob('card*/device')):
         try:
             u = int(u_p.read_text().strip())
             t = int(t_p.read_text().strip())
-            # Unified pool: dedicated VRAM plus GTT (system RAM the GPU maps).
-            for suffix in ('used', 'total'):
+            # Unified-memory APU only (GPU shares RAM): add GTT. Discrete cards stay VRAM-only.
+            apu = any(
+                'simd_count' in p.read_text() and int(next((l.split()[1] for l in p.read_text().splitlines() if l.startswith('simd_count')), 0)) > 0
+                and int(next((l.split()[1] for l in p.read_text().splitlines() if l.startswith('cpu_cores_count')), 0)) > 0
+                for p in Path('/sys/class/kfd/kfd/topology/nodes').glob('*/properties'))
+            for suffix in (('used', 'total') if apu else ()):
                 g = d / f'mem_info_gtt_{suffix}'
                 if g.exists():
                     v = int(g.read_text().strip())

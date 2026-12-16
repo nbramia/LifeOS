@@ -10,13 +10,15 @@
 # Not enough memory for command submission!" until the operator force-shut the
 # machine.
 #
-# Measurement: the unified pool the GPU can allocate from, read from AMDGPU
-# sysfs (works without rocm-smi). On an APU the dedicated carve-out
-# (mem_info_vram_*) is small and the GPU draws the rest from system RAM through
-# GTT (mem_info_gtt_*), so used = vram_used + gtt_used and total = vram_total +
-# gtt_total. Where the GTT files are absent (a discrete GPU, or the
-# LIFEOS_VRAM_CARD_DIR test hook holding only vram files) GTT counts as 0 and
-# the pool is the dedicated VRAM alone.
+# Measurement: the memory the GPU can allocate, read from AMDGPU sysfs (works
+# without rocm-smi). Dedicated VRAM (mem_info_vram_*) always counts. On a
+# unified-memory APU (a KFD topology node with both GPU SIMDs and CPU cores, or
+# LIFEOS_GPU_UNIFIED_MEMORY=1) the GPU also draws from system RAM through GTT
+# (mem_info_gtt_*): used = vram_used + gtt_used, and available = vram_free +
+# min(gtt_free, MemAvailable), so CPU workloads eating RAM raise the percentage.
+# PCT = used / (used + available). A discrete GPU, an undetectable topology, or
+# a device without GTT counters is measured on VRAM alone. Unreadable counters
+# skip the tick.
 #
 # Behaviour:
 #   - Alerts via Telegram when pool usage > THRESHOLD_PCT (default 80%)
@@ -209,7 +211,12 @@ check_gpu_hang() {
     fi
 
     local first resets lost processes holders msg
-    first=$(printf '%s\n' "$hang_lines" | head -1 | grep -oE "$HANG_PATTERN" | head -1)
+    # Parameter expansion, not ``| head -1``: head closing the pipe early would
+    # SIGPIPE the writer and, under pipefail, abort the script.
+    first=""
+    if [[ "${hang_lines%%$'\n'*}" =~ $HANG_PATTERN ]]; then
+        first="${BASH_REMATCH[0]}"
+    fi
     resets=$(printf '%s\n' "$kernel_log" | grep -c "GPU reset begin" || true)
     lost=""
     grep -q "VRAM is lost" <<< "$kernel_log" && lost=" VRAM was lost, so the desktop and GPU apps may have crashed."
@@ -348,18 +355,66 @@ if ! CARD_DIR=$(find_card_dir); then
     exit 0
 fi
 
-# Unified pool: dedicated VRAM plus GTT (system RAM the GPU maps). A missing
-# GTT file counts as 0.
+# Memory the GPU can still get. Dedicated VRAM always counts. On a
+# unified-memory APU the GPU also draws from system RAM through GTT, so GTT
+# used counts as used and GTT free, capped by MemAvailable (the pages come out
+# of RAM), counts as available. PCT = used / (used + available), so CPU
+# workloads eating RAM raise it too.
+#
+# An APU is a KFD topology node with both GPU SIMDs and CPU cores;
+# LIFEOS_GPU_UNIFIED_MEMORY=1/0 overrides detection. A discrete card (which
+# also exposes GTT files) or an undetectable topology is measured on VRAM alone.
+KFD_TOPOLOGY_DIR="${LIFEOS_KFD_TOPOLOGY_DIR:-/sys/class/kfd/kfd/topology/nodes}"
+MEMINFO_FILE="${LIFEOS_MEMINFO_FILE:-/proc/meminfo}"
+
+# Print the file's value if it holds a plain integer; fail otherwise.
 read_bytes() {
     local v
-    v=$(cat "$1" 2>/dev/null || echo "$2")
-    [[ "$v" =~ ^[0-9]+$ ]] || v="$2"
+    v=$(cat "$1" 2>/dev/null) || return 1
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
     echo "$v"
 }
-USED=$(( $(read_bytes "$CARD_DIR/mem_info_vram_used" 0) + $(read_bytes "$CARD_DIR/mem_info_gtt_used" 0) ))
-TOTAL=$(( $(read_bytes "$CARD_DIR/mem_info_vram_total" 0) + $(read_bytes "$CARD_DIR/mem_info_gtt_total" 0) ))
 
-if [ "$TOTAL" -le 0 ] || [ "$USED" -lt 0 ]; then
+is_unified_memory() {
+    case "${LIFEOS_GPU_UNIFIED_MEMORY:-}" in
+        1|true|yes) return 0 ;;
+        0|false|no) return 1 ;;
+    esac
+    local props simd cores
+    for props in "$KFD_TOPOLOGY_DIR"/*/properties; do
+        [ -f "$props" ] || continue
+        simd=$(awk '$1 == "simd_count" {print $2}' "$props")
+        cores=$(awk '$1 == "cpu_cores_count" {print $2}' "$props")
+        if [[ "$simd" =~ ^[0-9]+$ && "$cores" =~ ^[0-9]+$ ]] && [ "$simd" -gt 0 ] && [ "$cores" -gt 0 ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! VRAM_USED=$(read_bytes "$CARD_DIR/mem_info_vram_used") || ! VRAM_TOTAL=$(read_bytes "$CARD_DIR/mem_info_vram_total"); then
+    log "VRAM counters unreadable — skipping check"
+    exit 0
+fi
+USED=$VRAM_USED
+AVAIL=$(( VRAM_TOTAL > VRAM_USED ? VRAM_TOTAL - VRAM_USED : 0 ))
+
+if { [ -e "$CARD_DIR/mem_info_gtt_used" ] || [ -e "$CARD_DIR/mem_info_gtt_total" ]; } && is_unified_memory; then
+    if ! GTT_USED=$(read_bytes "$CARD_DIR/mem_info_gtt_used") || ! GTT_TOTAL=$(read_bytes "$CARD_DIR/mem_info_gtt_total"); then
+        log "GTT counters unreadable on a unified-memory GPU — skipping check"
+        exit 0
+    fi
+    GTT_FREE=$(( GTT_TOTAL > GTT_USED ? GTT_TOTAL - GTT_USED : 0 ))
+    MEM_AVAIL_KB=$(awk '$1 == "MemAvailable:" {print $2}' "$MEMINFO_FILE" 2>/dev/null || true)
+    if [[ "$MEM_AVAIL_KB" =~ ^[0-9]+$ ]] && [ $(( MEM_AVAIL_KB * 1024 )) -lt "$GTT_FREE" ]; then
+        GTT_FREE=$(( MEM_AVAIL_KB * 1024 ))
+    fi
+    USED=$(( USED + GTT_USED ))
+    AVAIL=$(( AVAIL + GTT_FREE ))
+fi
+TOTAL=$(( USED + AVAIL ))
+
+if [ "$TOTAL" -le 0 ]; then
     log "Sysfs returned unexpected values (used=$USED total=$TOTAL) — skipping check"
     exit 0
 fi
