@@ -550,35 +550,49 @@ log "GPU memory SATURATED: ${PCT}% (${USED_GB}/${TOTAL_GB} GB)"
 # rocm-smi only sees ROCm/KFD processes, so it is a fallback for when fdinfo
 # yields nothing. Failures are fine: we still alert, just without the breakdown.
 drm_consumers() {
-    LIFEOS_PROC_ROOT="$PROC_ROOT" python3 - <<'PYEOF'
+    LIFEOS_PROC_ROOT="$PROC_ROOT" timeout "${LIFEOS_DRM_SCAN_TIMEOUT:-10}" python3 - <<'PYEOF'
 import glob, os, re
 root = os.environ.get("LIFEOS_PROC_ROOT", "/proc")
+UNITS = {"": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
+
+def read(path):
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8", "replace")
+
+def region_bytes(text, region):
+    # Prefer drm-resident-<region>, fall back to drm-memory-<region>; drm-total-* is ignored.
+    for key in ("drm-resident-", "drm-memory-"):
+        m = re.search(r"^" + key + region + r":\s*(\d+)\s*(KiB|MiB|GiB)?", text, re.M)
+        if m:
+            return int(m.group(1)) * UNITS[m.group(2) or ""]
+    return 0
+
 rows = []
-for pid in os.listdir(root):
-    if not pid.isdigit():
-        continue
-    seen, kib = set(), 0
+seen = set()  # (drm-pdev, drm-client-id) across the whole scan: lowest PID owns a shared client
+for pid in sorted((p for p in os.listdir(root) if p.isdigit()), key=int):
+    total = 0
     for f in glob.glob(f"{root}/{pid}/fdinfo/*"):
         try:
-            t = open(f).read()
+            t = read(f)
         except OSError:
             continue
-        m = re.search(r"drm-client-id:\s*(\d+)", t)
-        if not m or m.group(1) in seen:
+        m = re.search(r"^drm-client-id:\s*(\d+)", t, re.M)
+        if not m:
             continue
-        seen.add(m.group(1))
-        for key in ("drm-memory-vram", "drm-memory-gtt"):
-            a = re.search(key + r":\s*(\d+)", t)
-            if a:
-                kib += int(a.group(1))
-    if kib > 0:
+        pdev = re.search(r"^drm-pdev:\s*(\S+)", t, re.M)
+        key = (pdev.group(1) if pdev else "", m.group(1))
+        if key in seen:
+            continue
+        seen.add(key)
+        total += region_bytes(t, "vram") + region_bytes(t, "gtt")
+    if total > 0:
         try:
-            comm = open(f"{root}/{pid}/comm").read().strip()
+            comm = read(f"{root}/{pid}/comm").strip()
         except OSError:
             comm = "?"
-        rows.append((kib, pid, comm))
-for kib, pid, comm in sorted(rows, reverse=True)[:5]:
-    print(f"  \u2022 PID {pid} ({comm}): {kib / 1024 / 1024:.1f} GB")
+        rows.append((total, pid, comm))
+for total, pid, comm in sorted(rows, reverse=True)[:5]:
+    print(f"  \u2022 PID {pid} ({comm}): {total / 1024**3:.1f} GB")
 PYEOF
 }
 
