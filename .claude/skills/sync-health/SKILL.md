@@ -86,24 +86,17 @@ print(f'chroma_vectors={chroma_count}')
 
 !`echo "lifeos-llm.service: $(systemctl is-active lifeos-llm.service 2>/dev/null || echo 'absent')"; echo "ollama.service:     $(systemctl is-active ollama.service 2>/dev/null || echo 'absent')"; echo "lifeos-llm enabled: $(systemctl is-enabled lifeos-llm.service 2>/dev/null || echo 'absent')"; echo "ollama enabled:     $(systemctl is-enabled ollama.service 2>/dev/null || echo 'absent')"`
 
-### VRAM usage (AMDGPU sysfs — primary source) + rocm-smi attribution
+### GPU memory usage (AMDGPU sysfs — primary source) + rocm-smi attribution
 
 !`~/.venvs/lifeos/bin/python -c "
 import subprocess
-from pathlib import Path
+from api.services.gpu_memory import get_gpu_memory_pool_bytes
 GB = 1024**3
-for d in sorted(Path('/sys/class/drm').glob('card*/device')):
-    u_p = d / 'mem_info_vram_used'
-    t_p = d / 'mem_info_vram_total'
-    if u_p.exists() and t_p.exists():
-        try:
-            u = int(u_p.read_text().strip())
-            t = int(t_p.read_text().strip())
-            if t > 0:
-                print(f'VRAM: {u/GB:.1f} / {t/GB:.1f} GB ({u*100//t}%)')
-        except Exception:
-            pass
-        break
+# Same pool as scripts/gpu-watchdog.sh: used / (used + available).
+pool = get_gpu_memory_pool_bytes()
+if pool and sum(pool) > 0:
+    u, a = pool
+    print(f'GPU memory: {u/GB:.1f} / {(u+a)/GB:.1f} GB ({u*100//(u+a)}%)')
 print('---')
 try:
     out = subprocess.run(['rocm-smi', '--showpids'], capture_output=True, text=True, timeout=5).stdout
