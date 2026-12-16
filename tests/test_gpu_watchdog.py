@@ -528,6 +528,24 @@ def test_apu_restore_waits_for_memory_the_llm_held(sandbox):
     assert not sandbox.marker.exists()
 
 
+def test_apu_restore_not_blocked_by_other_resident_gpu_user(sandbox):
+    """Another model stays loaded after the stop: the restore needs only what the LLM freed."""
+    extra = {"LIFEOS_VRAM_RECLAIM_PCT": "90", "LIFEOS_VRAM_RESTART_PCT": "70"}
+    # LLM 30 GiB + another model 50 GiB in GTT, CPU work leaves 5 GiB: 95% used.
+    for _ in range(2):
+        sandbox.tick_pool((1 * GIB, 1 * GIB), (80 * GIB, 96 * GIB),
+                          mem_available=5 * GIB, extra_env=extra)
+    assert len(_stops(sandbox.actions())) == 1
+    assert sandbox.marker.read_text().strip() == "81.0"
+    # LLM stopped, the other model stays: 51 GiB used, 46 GiB of GTT free and
+    # 60 GiB of RAM available -> 46 available, 53% used. The LLM freed 30 GiB,
+    # so 30 + 8 = 38 <= 46: restart (the whole 81 GiB would never come free).
+    sandbox.tick_pool((1 * GIB, 1 * GIB), (50 * GIB, 96 * GIB),
+                      mem_available=60 * GIB, extra_env=extra)
+    assert len(_starts(sandbox.actions())) == 1
+    assert not sandbox.marker.exists()
+
+
 def test_empty_marker_restores_on_percentage_alone(sandbox):
     sandbox.marker.write_text("")
     _pressure_tick(sandbox, 0, 30 * GIB)

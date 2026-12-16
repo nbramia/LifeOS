@@ -466,17 +466,21 @@ TOTAL_GB=$(awk -v t="$TOTAL" 'BEGIN {printf "%.1f", t/1024/1024/1024}')
 # --- Active reclaim restore: bring the LLM back once GPU memory has drained ---
 # If a previous tick stopped the LLM and VRAM is now well below the ceiling,
 # restart it so chat/agent surfaces recover without operator intervention.
-# On an APU the marker holds the GiB in use when the LLM was stopped: restore
-# only once that much plus RESTORE_MARGIN_GB is available again, so CPU memory
-# pressure does not loop stop/restart. An empty or non-numeric marker (a
-# discrete card, or a manual guard) restores on PCT alone.
+# On an APU the marker holds the GiB the pool had in use when the LLM was
+# stopped. What the LLM needs to reload is about what stopping it freed: that
+# figure minus the GiB in use now. Restore only once that much plus
+# RESTORE_MARGIN_GB is available, so CPU memory pressure does not loop
+# stop/restart, while other GPU users that stay resident don't block the
+# restore forever. An empty or non-numeric marker (a discrete card, or a
+# manual guard) restores on PCT alone.
 restore_ready() {
     local held avail_gb
     held=$(head -c 32 "$RECLAIM_MARKER" 2>/dev/null | tr -d ' \n' || true)
     [[ "$held" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
     [ "$UNIFIED" = 1 ] || return 0
     avail_gb=$(awk -v a="$AVAIL" 'BEGIN {printf "%.1f", a/1024/1024/1024}')
-    awk -v a="$avail_gb" -v h="$held" -v m="$RESTORE_MARGIN_GB" 'BEGIN {exit !(a >= h + m)}'
+    awk -v a="$avail_gb" -v h="$held" -v u="$USED_GB" -v m="$RESTORE_MARGIN_GB" \
+        'BEGIN {need = h - u; if (need < 0) need = 0; exit !(a >= need + m)}'
 }
 
 if [ -f "$RECLAIM_MARKER" ] && [ "$PCT" -lt "$RESTART_PCT" ] && restore_ready; then
