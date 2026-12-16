@@ -73,10 +73,22 @@ def test_host_reserve_is_configurable_and_floors_at_zero(tmp_path):
     assert _get(tmp_path, root, 1 * GIB // 1024, host_reserve_mb=8000) == 1024
 
 
-def test_unreadable_meminfo_uses_gtt_free(tmp_path):
+def test_unreadable_meminfo_on_apu_returns_none(tmp_path):
     root = _card(tmp_path, vram_total=1 * GIB, vram_used=1 * GIB, gtt_total=96 * GIB, gtt_used=30 * GIB)
-    got = get_available_gpu_memory_mb(root, tmp_path / "missing", _topology(tmp_path, 80, 0))
-    assert got == 66 * 1024
+    assert get_available_gpu_memory_mb(root, tmp_path / "missing", _topology(tmp_path, 80, 0)) is None
+
+
+@pytest.mark.parametrize("value", ["18446744073709547520", "-1", "junk"])
+def test_implausible_counters_return_none(tmp_path, value):
+    root = _card(tmp_path, vram_total=value, vram_used=0, gtt_total=96 * GIB, gtt_used=0)
+    assert _get(tmp_path, root, 100 * GIB // 1024) is None
+
+
+def test_used_above_total_returns_none(tmp_path):
+    root = _card(tmp_path, vram_total=1 * GIB, vram_used=2 * GIB)
+    assert _get(tmp_path, root, 100 * GIB // 1024) is None
+    root = _card(tmp_path / "b", vram_total=1 * GIB, vram_used=0, gtt_total=1 * GIB, gtt_used=2 * GIB)
+    assert _get(tmp_path / "b", root, 100 * GIB // 1024) is None
 
 
 def test_combined_node_apu_counts_gtt(tmp_path):
@@ -91,9 +103,9 @@ def test_discrete_gpu_ignores_gtt(tmp_path):
 
 def test_override_env(tmp_path, monkeypatch):
     root = _card(tmp_path, vram_total=1 * GIB, vram_used=1 * GIB, gtt_total=96 * GIB, gtt_used=0)
-    monkeypatch.setenv("LIFEOS_GPU_UNIFIED_MEMORY", "0")
+    monkeypatch.setenv("LIFEOS_GPU_UNIFIED_MEMORY", "OFF")
     assert _get(tmp_path, root, 100 * GIB // 1024) == 0
-    monkeypatch.setenv("LIFEOS_GPU_UNIFIED_MEMORY", "1")
+    monkeypatch.setenv("LIFEOS_GPU_UNIFIED_MEMORY", "On")
     assert _get(tmp_path, root, 100 * GIB // 1024, simd=0, cores=0) == 96 * 1024
 
 

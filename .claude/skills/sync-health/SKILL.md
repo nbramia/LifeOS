@@ -90,31 +90,13 @@ print(f'chroma_vectors={chroma_count}')
 
 !`~/.venvs/lifeos/bin/python -c "
 import subprocess
-from pathlib import Path
+from api.services.gpu_memory import get_gpu_memory_pool_bytes
 GB = 1024**3
-for d in sorted(Path('/sys/class/drm').glob('card*/device')):
-    u_p = d / 'mem_info_vram_used'
-    t_p = d / 'mem_info_vram_total'
-    if u_p.exists() and t_p.exists():
-        try:
-            u = int(u_p.read_text().strip())
-            t = int(t_p.read_text().strip())
-            # Unified-memory APU only (GPU shares RAM): add GTT. Discrete cards stay VRAM-only.
-            apu = any(
-                'simd_count' in p.read_text() and int(next((l.split()[1] for l in p.read_text().splitlines() if l.startswith('simd_count')), 0)) > 0
-                and int(next((l.split()[1] for l in p.read_text().splitlines() if l.startswith('cpu_cores_count')), 0)) > 0
-                for p in Path('/sys/class/kfd/kfd/topology/nodes').glob('*/properties'))
-            for suffix in (('used', 'total') if apu else ()):
-                g = d / f'mem_info_gtt_{suffix}'
-                if g.exists():
-                    v = int(g.read_text().strip())
-                    if suffix == 'used': u += v
-                    else: t += v
-            if t > 0:
-                print(f'GPU memory: {u/GB:.1f} / {t/GB:.1f} GB ({u*100//t}%)')
-        except Exception:
-            pass
-        break
+# Same pool as scripts/gpu-watchdog.sh: used / (used + available).
+pool = get_gpu_memory_pool_bytes()
+if pool and sum(pool) > 0:
+    u, a = pool
+    print(f'GPU memory: {u/GB:.1f} / {(u+a)/GB:.1f} GB ({u*100//(u+a)}%)')
 print('---')
 try:
     out = subprocess.run(['rocm-smi', '--showpids'], capture_output=True, text=True, timeout=5).stdout

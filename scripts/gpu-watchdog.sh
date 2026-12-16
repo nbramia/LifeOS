@@ -13,12 +13,14 @@
 # Measurement: the memory the GPU can allocate, read from AMDGPU sysfs (works
 # without rocm-smi). Dedicated VRAM (mem_info_vram_*) always counts. On a
 # unified-memory APU (a KFD GPU node with CPU cores or local_mem_size 0, or
-# LIFEOS_GPU_UNIFIED_MEMORY=1) the GPU also draws from system RAM through GTT
+# LIFEOS_GPU_UNIFIED_MEMORY=1; see below) the GPU also draws from system RAM through GTT
 # (mem_info_gtt_*): used = vram_used + gtt_used, and available = vram_free +
 # min(gtt_free, MemAvailable), so CPU workloads eating RAM raise the percentage.
 # PCT = used / (used + available). A discrete GPU, an undetectable topology, or
-# a device without GTT counters is measured on VRAM alone. Unreadable counters
-# skip the tick.
+# a device without GTT counters is measured on VRAM alone. Unreadable or
+# implausible counters (used > total, > 2^62) and a missing MemAvailable on an
+# APU skip the tick. After a reclaim on an APU the LLM restarts only once the
+# memory it held plus LIFEOS_VRAM_RESTORE_MARGIN_GB (default 8) is available.
 #
 # Behaviour:
 #   - Alerts via Telegram when pool usage > THRESHOLD_PCT (default 80%)
@@ -87,6 +89,8 @@ RECLAIM_PCT="${LIFEOS_VRAM_RECLAIM_PCT:-92}"
 RECLAIM_STRIKES="${LIFEOS_VRAM_RECLAIM_STRIKES:-2}"
 RESTART_PCT="${LIFEOS_VRAM_RESTART_PCT:-60}"
 LLM_SERVICE="${LIFEOS_LLM_SERVICE:-lifeos-llm.service}"
+# On an APU, the LLM restarts only when this many GiB beyond what it held are available.
+RESTORE_MARGIN_GB="${LIFEOS_VRAM_RESTORE_MARGIN_GB:-8}"
 
 mkdir -p "$STATE_DIR"
 
@@ -329,7 +333,13 @@ reclaim_gpu_memory() {
         return 1  # not running — nothing this service can free
     fi
     if sudo -n systemctl stop "$LLM_SERVICE" 2>/dev/null; then
-        : > "$RECLAIM_MARKER"
+        # On an APU, record the GiB in use so a restore waits for that much
+        # to be available again (CPU pressure would otherwise loop).
+        if [ "${UNIFIED:-0}" = 1 ]; then
+            printf '%s\n' "$USED_GB" > "$RECLAIM_MARKER"
+        else
+            : > "$RECLAIM_MARKER"
+        fi
         log "RECLAIM: stopped $LLM_SERVICE at ${PCT}% GPU memory to prevent a GPU lockup"
         return 0
     fi
@@ -363,23 +373,36 @@ fi
 #
 # An APU is a KFD GPU node (simd_count > 0) that also has CPU cores or reports
 # local_mem_size 0 (the GPU and CPU are separate nodes on current kernels; a
-# discrete card reports its VRAM size). LIFEOS_GPU_UNIFIED_MEMORY=1/0 overrides detection. A discrete card (which
+# discrete card reports its VRAM size). LIFEOS_GPU_UNIFIED_MEMORY (1/true/yes/on or 0/false/no/off, from the environment
+# or $ENV_FILE) overrides detection. A discrete card (which
 # also exposes GTT files) or an undetectable topology is measured on VRAM alone.
 KFD_TOPOLOGY_DIR="${LIFEOS_KFD_TOPOLOGY_DIR:-/sys/class/kfd/kfd/topology/nodes}"
 MEMINFO_FILE="${LIFEOS_MEMINFO_FILE:-/proc/meminfo}"
 
-# Print the file's value if it holds a plain integer; fail otherwise.
+# Print the file's value if it holds a plain integer no larger than 2^62 (a
+# wrapped or garbage counter reads as 2^64-ish); fail otherwise.
 read_bytes() {
     local v
     v=$(cat "$1" 2>/dev/null) || return 1
-    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    [[ "$v" =~ ^[0-9]{1,19}$ ]] || return 1
+    [ "${#v}" -lt 19 ] || [ "$v" -le 4611686018427387904 ] || return 1
     echo "$v"
 }
 
+# LIFEOS_GPU_UNIFIED_MEMORY from the process environment, else $ENV_FILE (the
+# unit has no EnvironmentFile). Accepts 1/true/yes/on and 0/false/no/off, any case.
+unified_override() {
+    local v="${LIFEOS_GPU_UNIFIED_MEMORY:-}"
+    if [ -z "$v" ] && [ -f "$ENV_FILE" ]; then
+        v=$(grep '^LIFEOS_GPU_UNIFIED_MEMORY=' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d '"'"'"' \r' || true)
+    fi
+    echo "${v,,}"
+}
+
 is_unified_memory() {
-    case "${LIFEOS_GPU_UNIFIED_MEMORY:-}" in
-        1|true|yes) return 0 ;;
-        0|false|no) return 1 ;;
+    case "$(unified_override)" in
+        1|true|yes|on) return 0 ;;
+        0|false|no|off) return 1 ;;
     esac
     local props simd cores lmem
     for props in "$KFD_TOPOLOGY_DIR"/*/properties; do
@@ -399,19 +422,33 @@ if ! VRAM_USED=$(read_bytes "$CARD_DIR/mem_info_vram_used") || ! VRAM_TOTAL=$(re
     log "VRAM counters unreadable — skipping check"
     exit 0
 fi
+if [ "$VRAM_USED" -gt "$VRAM_TOTAL" ]; then
+    log "VRAM used ($VRAM_USED) exceeds total ($VRAM_TOTAL) — skipping check"
+    exit 0
+fi
 USED=$VRAM_USED
-AVAIL=$(( VRAM_TOTAL > VRAM_USED ? VRAM_TOTAL - VRAM_USED : 0 ))
+AVAIL=$(( VRAM_TOTAL - VRAM_USED ))
+UNIFIED=0
 
 if { [ -e "$CARD_DIR/mem_info_gtt_used" ] || [ -e "$CARD_DIR/mem_info_gtt_total" ]; } && is_unified_memory; then
     if ! GTT_USED=$(read_bytes "$CARD_DIR/mem_info_gtt_used") || ! GTT_TOTAL=$(read_bytes "$CARD_DIR/mem_info_gtt_total"); then
         log "GTT counters unreadable on a unified-memory GPU — skipping check"
         exit 0
     fi
-    GTT_FREE=$(( GTT_TOTAL > GTT_USED ? GTT_TOTAL - GTT_USED : 0 ))
+    if [ "$GTT_USED" -gt "$GTT_TOTAL" ]; then
+        log "GTT used ($GTT_USED) exceeds total ($GTT_TOTAL) — skipping check"
+        exit 0
+    fi
+    GTT_FREE=$(( GTT_TOTAL - GTT_USED ))
     MEM_AVAIL_KB=$(awk '$1 == "MemAvailable:" {print $2}' "$MEMINFO_FILE" 2>/dev/null || true)
-    if [[ "$MEM_AVAIL_KB" =~ ^[0-9]+$ ]] && [ $(( MEM_AVAIL_KB * 1024 )) -lt "$GTT_FREE" ]; then
+    if ! [[ "$MEM_AVAIL_KB" =~ ^[0-9]{1,15}$ ]]; then
+        log "MemAvailable unreadable on a unified-memory GPU — skipping check"
+        exit 0
+    fi
+    if [ $(( MEM_AVAIL_KB * 1024 )) -lt "$GTT_FREE" ]; then
         GTT_FREE=$(( MEM_AVAIL_KB * 1024 ))
     fi
+    UNIFIED=1
     USED=$(( USED + GTT_USED ))
     AVAIL=$(( AVAIL + GTT_FREE ))
 fi
@@ -429,7 +466,20 @@ TOTAL_GB=$(awk -v t="$TOTAL" 'BEGIN {printf "%.1f", t/1024/1024/1024}')
 # --- Active reclaim restore: bring the LLM back once GPU memory has drained ---
 # If a previous tick stopped the LLM and VRAM is now well below the ceiling,
 # restart it so chat/agent surfaces recover without operator intervention.
-if [ -f "$RECLAIM_MARKER" ] && [ "$PCT" -lt "$RESTART_PCT" ]; then
+# On an APU the marker holds the GiB in use when the LLM was stopped: restore
+# only once that much plus RESTORE_MARGIN_GB is available again, so CPU memory
+# pressure does not loop stop/restart. An empty or non-numeric marker (a
+# discrete card, or a manual guard) restores on PCT alone.
+restore_ready() {
+    local held avail_gb
+    held=$(head -c 32 "$RECLAIM_MARKER" 2>/dev/null | tr -d ' \n' || true)
+    [[ "$held" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+    [ "$UNIFIED" = 1 ] || return 0
+    avail_gb=$(awk -v a="$AVAIL" 'BEGIN {printf "%.1f", a/1024/1024/1024}')
+    awk -v a="$avail_gb" -v h="$held" -v m="$RESTORE_MARGIN_GB" 'BEGIN {exit !(a >= h + m)}'
+}
+
+if [ -f "$RECLAIM_MARKER" ] && [ "$PCT" -lt "$RESTART_PCT" ] && restore_ready; then
     if restore_llm; then
         # ``|| true``: a failed Telegram POST must not abort the run under set -e
         # now that the LLM has already been restarted and the marker cleared.

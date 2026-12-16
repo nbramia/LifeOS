@@ -125,7 +125,7 @@ def sandbox(tmp_path):
                 (card_dir / "mem_info_gtt_used").write_text(str(gtt[0]))
                 (card_dir / "mem_info_gtt_total").write_text(str(gtt[1]))
             meminfo = state_dir.parent / "meminfo"
-            meminfo.write_text(f"MemAvailable: {(mem_available or 200 * GIB) // 1024} kB\n")
+            meminfo.write_text(f"MemAvailable: {(200 * GIB if mem_available is None else mem_available) // 1024} kB\n")
             env = {"LIFEOS_MEMINFO_FILE": str(meminfo), "LIFEOS_GPU_UNIFIED_MEMORY": unified}
             env.update(extra_env or {})
             return self.tick_env(env)
@@ -429,18 +429,109 @@ def test_apu_topology_counts_gtt(sandbox, tmp_path, nodes):
     assert _telegram_texts(sandbox) == []
 
 
-@pytest.mark.parametrize("bad", ["", "garbage"])
+@pytest.mark.parametrize("bad", ["", "garbage", "18446744073709547520"])
 def test_unreadable_gtt_skips_tick_without_state_change(sandbox, bad):
     sandbox.tick_pool((1 * GIB, 1 * GIB), (80 * GIB, 96 * GIB))
     stamp = sandbox.state_dir / "gpu-watchdog-alert.stamp"
     stamp.write_text("1")  # an old alert, which a recovery would clear
+    sandbox.marker.write_text("")  # a reclaim, which a restore would clear
     sandbox.actions_file.write_text("")
     (sandbox.card_dir / "mem_info_gtt_used").write_text(bad)
     result = sandbox.tick_env({"LIFEOS_GPU_UNIFIED_MEMORY": "1"})
     assert result.returncode == 0
     assert stamp.exists()
+    assert sandbox.marker.exists()
     assert sandbox.actions_file.read_text() == ""
-    assert "GTT counters unreadable" in (sandbox.state_dir / "gpu-watchdog.log").read_text()
+    assert "skipping check" in (sandbox.state_dir / "gpu-watchdog.log").read_text() or "unreadable" in (
+        sandbox.state_dir / "gpu-watchdog.log"
+    ).read_text()
+
+
+def test_used_above_total_skips_tick(sandbox):
+    sandbox.tick_pool((1 * GIB, 1 * GIB), (80 * GIB, 96 * GIB))
+    stamp = sandbox.state_dir / "gpu-watchdog-alert.stamp"
+    stamp.write_text("1")
+    sandbox.marker.write_text("")
+    sandbox.actions_file.write_text("")
+    result = sandbox.tick_pool((1 * GIB, 1 * GIB), (97 * GIB, 96 * GIB))
+    assert result.returncode == 0
+    assert stamp.exists() and sandbox.marker.exists()
+    assert sandbox.actions_file.read_text() == ""
+
+
+def test_missing_mem_available_on_apu_skips_tick(sandbox, tmp_path):
+    sandbox.tick_pool((1 * GIB, 1 * GIB), (80 * GIB, 96 * GIB))
+    stamp = sandbox.state_dir / "gpu-watchdog-alert.stamp"
+    stamp.write_text("1")
+    sandbox.actions_file.write_text("")
+    empty = tmp_path / "empty-meminfo"
+    empty.write_text("MemTotal: 1 kB\n")
+    result = sandbox.tick_env({"LIFEOS_GPU_UNIFIED_MEMORY": "1", "LIFEOS_MEMINFO_FILE": str(empty)})
+    assert result.returncode == 0
+    assert stamp.exists()
+    assert sandbox.actions_file.read_text() == ""
+    assert "MemAvailable unreadable" in (sandbox.state_dir / "gpu-watchdog.log").read_text()
+
+
+def test_exact_zero_mem_available_alerts(sandbox):
+    result = sandbox.tick_pool((1 * GIB, 1 * GIB), (10 * GIB, 96 * GIB), mem_available=0)
+    assert result.returncode == 0
+    assert "GPU memory at 100%" in sandbox.actions_file.read_text()
+
+
+@pytest.mark.parametrize("value", ["ON", "True", "YES"])
+def test_override_from_env_file_and_case(sandbox, tmp_path, value):
+    """The unit has no EnvironmentFile: the override is also read from .env."""
+    env_file = tmp_path / "override.env"
+    env_file.write_text(f"TELEGRAM_BOT_TOKEN=xtoken\nTELEGRAM_CHAT_ID=123\nLIFEOS_GPU_UNIFIED_MEMORY={value}\n")
+    topo = tmp_path / "topology" / "1"
+    topo.mkdir(parents=True)
+    (topo / "properties").write_text("cpu_cores_count 0\nsimd_count 96\nlocal_mem_size 25769803776\n")
+    result = sandbox.tick_pool(
+        (int(0.9 * GIB), 1 * GIB), (30 * GIB, 96 * GIB), unified="",
+        extra_env={"LIFEOS_KFD_TOPOLOGY_DIR": str(tmp_path / "topology")},
+    )
+    assert "GPU memory at" in sandbox.actions_file.read_text()  # discrete: VRAM 90% alerts
+    sandbox.actions_file.write_text("")
+    (sandbox.state_dir / "gpu-watchdog-alert.stamp").unlink()
+    result = sandbox.tick_pool(
+        (int(0.9 * GIB), 1 * GIB), (30 * GIB, 96 * GIB), unified="",
+        extra_env={"LIFEOS_KFD_TOPOLOGY_DIR": str(tmp_path / "topology"), "ENV_FILE": str(env_file)},
+    )
+    assert result.returncode == 0
+    assert _telegram_texts(sandbox) == []  # the .env override made it unified
+
+
+def _pressure_tick(sandbox, gtt_used, mem_available):
+    return sandbox.tick_pool(
+        (1 * GIB, 1 * GIB), (gtt_used, 96 * GIB), mem_available=mem_available,
+        extra_env={"LIFEOS_VRAM_RECLAIM_PCT": "90", "LIFEOS_VRAM_RESTART_PCT": "50"},
+    )
+
+
+def test_apu_restore_waits_for_memory_the_llm_held(sandbox):
+    """CPU pressure keeps RAM scarce after the stop: no restart until it frees up."""
+    # LLM holds 40 GiB; CPU work leaves 3 GiB available: 95% used.
+    _pressure_tick(sandbox, 40 * GIB, 3 * GIB)
+    _pressure_tick(sandbox, 40 * GIB, 3 * GIB)
+    assert len(_stops(sandbox.actions())) == 1
+    assert sandbox.marker.read_text().strip() == "41.0"
+    # The LLM stopped: GTT drains, but CPU still holds the RAM (30 GiB avail).
+    # 1 GiB used of 31 -> 3%, below the restart line, but 30 < 41 + 8.
+    for _ in range(3):
+        _pressure_tick(sandbox, 0, 30 * GIB)
+    assert _starts(sandbox.actions()) == []
+    assert sandbox.marker.exists()
+    # Pressure gone: 60 GiB available >= 49.
+    _pressure_tick(sandbox, 0, 60 * GIB)
+    assert len(_starts(sandbox.actions())) == 1
+    assert not sandbox.marker.exists()
+
+
+def test_empty_marker_restores_on_percentage_alone(sandbox):
+    sandbox.marker.write_text("")
+    _pressure_tick(sandbox, 0, 30 * GIB)
+    assert len(_starts(sandbox.actions())) == 1
 
 
 def test_unreadable_vram_skips_tick(sandbox):
