@@ -568,3 +568,40 @@ def test_hang_alert_with_many_matching_lines_survives_sigpipe(sandbox, tmp_path)
     result = sandbox.tick(10, extra_env=_sdma_env(sandbox, tmp_path, log))
     assert result.returncode == 0, result.stderr
     assert '"ring gfx_0.0.0 timeout" (20000 line(s))' in sandbox.actions_file.read_text()
+
+
+def test_alert_lists_top_consumers_from_drm_fdinfo(sandbox, tmp_path):
+    """Vulkan users are invisible to rocm-smi; the alert reads DRM fdinfo instead.
+
+    Two fds sharing one drm-client-id must count once, and vram + gtt are summed.
+    """
+    proc_root = tmp_path / "fakeproc"
+    gib = 1024 * 1024  # KiB per GiB
+
+    def fd(pid, name, client, vram, gtt):
+        d = proc_root / pid / "fdinfo"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(
+            f"pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t{client}\n"
+            f"drm-memory-vram:\t{vram} KiB\ndrm-memory-gtt:\t{gtt} KiB\n"
+        )
+
+    (proc_root / "100").mkdir(parents=True)
+    (proc_root / "100" / "comm").write_text("small-proc\n")
+    fd("100", "5", 7, 1 * gib, 0)
+    (proc_root / "200").mkdir(parents=True)
+    (proc_root / "200" / "comm").write_text("llama-server\n")
+    fd("200", "5", 9, 0, 40 * gib)
+    fd("200", "6", 9, 0, 40 * gib)  # same client id: must not double count
+    fd("200", "7", 11, 10 * gib, 0)  # second client: adds 10 GB
+    (proc_root / "300").mkdir(parents=True)  # no DRM fds
+    (proc_root / "300" / "comm").write_text("bash\n")
+
+    result = sandbox.tick(85, extra_env={"LIFEOS_PROC_ROOT": str(proc_root)})
+    assert result.returncode == 0
+    curl = sandbox.actions_file.read_text()  # the alert text spans several lines
+    big = "PID 200 (llama-server): 50.0 GB"
+    small = "PID 100 (small-proc): 1.0 GB"
+    assert big in curl and small in curl
+    assert curl.index(big) < curl.index(small)
+    assert "PID 300" not in curl

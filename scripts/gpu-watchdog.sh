@@ -25,7 +25,8 @@
 # Behaviour:
 #   - Alerts via Telegram when pool usage > THRESHOLD_PCT (default 80%)
 #   - Rate-limits alerts to one per COOLDOWN_MIN (default 60 min)
-#   - When rocm-smi is present, includes top per-PID consumers in the alert
+#   - Includes the top per-PID consumers (from /proc/<pid>/fdinfo DRM
+#     accounting, any API; rocm-smi, then ps RSS, as fallbacks) in the alert
 #   - Posts a recovery message when usage drops back below the threshold
 #   - ACTIVE RECLAIM: when usage stays >= RECLAIM_PCT (default 92%) for
 #     RECLAIM_STRIKES consecutive ticks, stops the local LLM service to free
@@ -543,10 +544,50 @@ fi
 
 log "GPU memory SATURATED: ${PCT}% (${USED_GB}/${TOTAL_GB} GB)"
 
-# Try to attribute usage via rocm-smi. Failures are fine — we still alert,
-# just without the per-process breakdown.
+# Attribute usage from the kernel's per-process DRM accounting
+# (/proc/<pid>/fdinfo/*), which covers every API (Vulkan, ROCm, OpenGL). Each
+# drm-client-id counts once per process; vram + gtt are summed per process.
+# rocm-smi only sees ROCm/KFD processes, so it is a fallback for when fdinfo
+# yields nothing. Failures are fine: we still alert, just without the breakdown.
+drm_consumers() {
+    LIFEOS_PROC_ROOT="$PROC_ROOT" python3 - <<'PYEOF'
+import glob, os, re
+root = os.environ.get("LIFEOS_PROC_ROOT", "/proc")
+rows = []
+for pid in os.listdir(root):
+    if not pid.isdigit():
+        continue
+    seen, kib = set(), 0
+    for f in glob.glob(f"{root}/{pid}/fdinfo/*"):
+        try:
+            t = open(f).read()
+        except OSError:
+            continue
+        m = re.search(r"drm-client-id:\s*(\d+)", t)
+        if not m or m.group(1) in seen:
+            continue
+        seen.add(m.group(1))
+        for key in ("drm-memory-vram", "drm-memory-gtt"):
+            a = re.search(key + r":\s*(\d+)", t)
+            if a:
+                kib += int(a.group(1))
+    if kib > 0:
+        try:
+            comm = open(f"{root}/{pid}/comm").read().strip()
+        except OSError:
+            comm = "?"
+        rows.append((kib, pid, comm))
+for kib, pid, comm in sorted(rows, reverse=True)[:5]:
+    print(f"  \u2022 PID {pid} ({comm}): {kib / 1024 / 1024:.1f} GB")
+PYEOF
+}
+
 CONSUMERS=""
-if command -v rocm-smi > /dev/null 2>&1; then
+if command -v python3 > /dev/null 2>&1; then
+    CONSUMERS=$(drm_consumers 2>/dev/null || true)
+fi
+
+if [ -z "$CONSUMERS" ] && command -v rocm-smi > /dev/null 2>&1; then
     CONSUMERS=$(rocm-smi --showpids 2>/dev/null \
         | awk '/^[0-9]+/ {gb=$4/1024/1024/1024; printf "  • PID %s (%s): %.1f GB\n", $1, $2, gb}' \
         | sort -t: -k2 -nr | head -5 || true)
