@@ -619,6 +619,21 @@ drops one. Older `imessage_<rowid>` ids remain valid and coexist with these.
 `scripts/repair_imessage_duplicates.py` applies the same rules to remove
 leftover duplicates.
 
+#### iMessage associated message type
+
+`data/imessage.db` keeps chat.db's `message.associated_message_type` in a
+nullable column of the same name. The export copies the exact integer; a source
+without the column, or a null or non-integer value, is stored as NULL. NULL
+means unknown and is never read as `0`. Opening a store without the column adds
+it, and queries against a store file without it return unknown, so an import
+from an exporter without the column does not break readers.
+
+`scripts/refresh_imessage_message_types.py` fills unknown values on exported
+rows. It runs where chat.db is readable and fills a row only when the source row
+at the same ROWID also has the same message key, handle and text. It writes no
+other column and leaves the export cursor alone. The next Apple export carries
+the filled values to the server with the rest of the store.
+
 #### Hidden people
 
 Consistency verification deletes interactions that belong to hidden people, so

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from api.services.imessage_identity import message_key
 from api.services.phone_utils import normalize_phone
 from config.settings import settings
 
@@ -189,6 +190,48 @@ class IMessageRecord:
     handle_normalized: Optional[str]  # E.164 phone number if applicable
     service: str  # "iMessage", "SMS", "RCS"
     person_entity_id: Optional[str] = None  # Joined PersonEntity ID
+    # chat.db message.associated_message_type, unmodified: 0 is an ordinary
+    # message, nonzero an associated action such as a reaction. None = unknown.
+    associated_message_type: Optional[int] = None
+
+
+def _exact_int(value) -> Optional[int]:
+    """The value if SQLite stored it as an integer, else None (unknown)."""
+    return value if type(value) is int else None
+
+
+def _message_text(text: Optional[str], attributed_body: Optional[bytes]) -> Optional[str]:
+    """Exported text of a chat.db row: the text column, else attributedBody."""
+    if not text and attributed_body:
+        return extract_text_from_attributed_body(attributed_body)
+    return text
+
+
+def _row_to_record(row: sqlite3.Row) -> IMessageRecord:
+    """Build a record from a ``SELECT *`` row of the messages table.
+
+    The store file can be replaced underneath a running process by an export
+    whose schema has no associated_message_type column; that reads as unknown.
+    """
+    has_type = "associated_message_type" in row.keys()
+    return IMessageRecord(
+        rowid=row["rowid"],
+        text=row["text"],
+        timestamp=datetime.fromisoformat(row["timestamp"]),
+        is_from_me=bool(row["is_from_me"]),
+        handle=row["handle"],
+        handle_normalized=row["handle_normalized"],
+        service=row["service"],
+        person_entity_id=row["person_entity_id"],
+        associated_message_type=(
+            _exact_int(row["associated_message_type"]) if has_type else None
+        ),
+    )
+
+
+# Store rows checked against the source per refresh query; below SQLite's
+# lowest default bound-variable limit (999).
+_REFRESH_BATCH_SIZE = 500
 
 
 class IMessageStore:
@@ -204,15 +247,20 @@ class IMessageStore:
     # Source database path (macOS Messages)
     SOURCE_DB_PATH = Path.home() / "Library" / "Messages" / "chat.db"
 
-    def __init__(self, storage_path: str = "./data/imessage.db"):
+    def __init__(
+        self, storage_path: str = "./data/imessage.db", ensure_schema: bool = True
+    ):
         """
         Initialize the iMessage store.
 
         Args:
             storage_path: Path to local SQLite database for exports
+            ensure_schema: Create or migrate the database on open. False leaves
+                the file untouched, for callers that only preview changes.
         """
         self.storage_path = Path(storage_path)
-        self._ensure_schema()
+        if ensure_schema:
+            self._ensure_schema()
 
     def _ensure_schema(self) -> None:
         """Create the local database schema if it doesn't exist."""
@@ -229,7 +277,8 @@ class IMessageStore:
                     handle TEXT NOT NULL,
                     handle_normalized TEXT,
                     service TEXT NOT NULL,
-                    person_entity_id TEXT
+                    person_entity_id TEXT,
+                    associated_message_type INTEGER
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_messages_handle_normalized
@@ -246,6 +295,16 @@ class IMessageStore:
                     value TEXT NOT NULL
                 );
             """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+            if "associated_message_type" not in columns:
+                try:
+                    conn.execute(
+                        "ALTER TABLE messages ADD COLUMN associated_message_type INTEGER"
+                    )
+                except sqlite3.OperationalError as e:
+                    # Another process opening the store added it first.
+                    if "duplicate column name" not in str(e).lower():
+                        raise
 
     def _get_last_synced_rowid(self) -> int:
         """Get the last synced ROWID for incremental sync."""
@@ -322,7 +381,8 @@ class IMessageStore:
                 m.date,
                 m.is_from_me,
                 h.id as handle,
-                m.service
+                m.service,
+                {associated_message_type} AS associated_message_type
             FROM message m
             LEFT JOIN handle h ON m.handle_id = h.ROWID
             WHERE m.ROWID > ?
@@ -339,7 +399,7 @@ class IMessageStore:
             batch = []
             max_rowid = last_rowid
 
-            for row in self._iter_source_rows(query, last_rowid):
+            for row in self._iter_source_rows(query, (last_rowid,)):
                 rowid = row["ROWID"]
                 text = row["text"]
                 attributed_body = row["attributedBody"]
@@ -349,9 +409,7 @@ class IMessageStore:
                 service = row["service"] or "Unknown"
 
                 # Try text field first, then attributedBody
-                final_text = text
-                if not final_text and attributed_body:
-                    final_text = extract_text_from_attributed_body(attributed_body)
+                final_text = _message_text(text, attributed_body)
 
                 # Skip messages with no extractable text (attachments, etc.)
                 if not final_text:
@@ -377,6 +435,7 @@ class IMessageStore:
                     handle,
                     handle_normalized,
                     service,
+                    _exact_int(row["associated_message_type"]),
                 ))
 
                 max_rowid = max(max_rowid, rowid)
@@ -403,8 +462,11 @@ class IMessageStore:
 
         return stats
 
-    def _iter_source_rows(self, query: str, last_rowid: int):
+    def _iter_source_rows(self, query: str, params: tuple):
         """Yield rows from the macOS Messages database.
+
+        ``{associated_message_type}`` in the query becomes that source column,
+        or NULL when the source schema does not have it.
 
         The source connection and its error handling live entirely inside this
         generator. A generator's ``except`` clause is only active while the
@@ -418,7 +480,18 @@ class IMessageStore:
                 sqlite3.connect(f"file:{self.SOURCE_DB_PATH}?mode=ro", uri=True)
             ) as source_conn:
                 source_conn.row_factory = sqlite3.Row
-                yield from source_conn.execute(query, (last_rowid,))
+                columns = {
+                    row["name"]
+                    for row in source_conn.execute("PRAGMA table_info(message)")
+                }
+                expression = (
+                    "m.associated_message_type"
+                    if "associated_message_type" in columns
+                    else "NULL"
+                )
+                yield from source_conn.execute(
+                    query.format(associated_message_type=expression), params
+                )
         except sqlite3.OperationalError as e:
             if "unable to open database" in str(e).lower():
                 raise PermissionError(
@@ -434,7 +507,8 @@ class IMessageStore:
         """Insert a batch of messages.
 
         Args:
-            batch: Rows to insert.
+            batch: Rows to insert. A row without the trailing
+                associated_message_type is stored with it unknown (NULL).
             conn: Optional caller-owned connection to reuse. Exports pass the
                 connection they hold open for the whole run; opening one per
                 batch exhausts the process file-descriptor limit on a full
@@ -442,9 +516,11 @@ class IMessageStore:
         """
         sql = """
             INSERT OR REPLACE INTO messages
-            (rowid, text, timestamp, is_from_me, handle, handle_normalized, service)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (rowid, text, timestamp, is_from_me, handle, handle_normalized, service,
+             associated_message_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """
+        batch = [(*row, None)[:8] for row in batch]
         if conn is not None:
             with conn:
                 conn.executemany(sql, batch)
@@ -452,6 +528,146 @@ class IMessageStore:
 
         with closing(sqlite3.connect(self.storage_path)) as own_conn, own_conn:
             own_conn.executemany(sql, batch)
+
+    def refresh_associated_message_types(
+        self,
+        max_rows: int = 10_000,
+        after_rowid: int = 0,
+        dry_run: bool = False,
+    ) -> dict:
+        """Fill unknown associated message types from the source database.
+
+        Examines at most ``max_rows`` stored messages whose type is unknown,
+        in rowid order after ``after_rowid``. A chat.db ROWID can name a
+        different message once chat.db is rebuilt, so a type is copied only
+        when the source row at that rowid also has the same message key (UTC
+        second and direction), handle and exported text. Anything else stays
+        unknown.
+
+        Only associated_message_type is written, and only while it is still
+        NULL on an otherwise unchanged row, so a retry or a concurrent run is
+        harmless. The export cursor is not read or written.
+
+        A dry run opens the store read-only and accepts one without the
+        associated_message_type column, where every row is unknown. Otherwise
+        the column is added first if it is missing.
+
+        Returns:
+            Counts, plus ``next_after_rowid`` to resume from and ``complete``,
+            True when no unknown rows remain past it.
+        """
+        if max_rows < 1:
+            raise ValueError("max_rows must be at least 1")
+        if not self.SOURCE_DB_PATH.exists():
+            raise FileNotFoundError(
+                f"iMessage database not found at {self.SOURCE_DB_PATH}. "
+                "Ensure Full Disk Access is granted."
+            )
+
+        stats = {
+            "examined": 0,
+            "updated": 0,
+            "source_missing": 0,
+            "source_mismatch": 0,
+            "source_type_unknown": 0,
+            "changed_during_refresh": 0,
+            "next_after_rowid": after_rowid,
+            "complete": False,
+        }
+
+        if dry_run:
+            store_conn = sqlite3.connect(
+                f"{self.storage_path.resolve().as_uri()}?mode=ro", uri=True
+            )
+        else:
+            self._ensure_schema()
+            store_conn = sqlite3.connect(self.storage_path)
+
+        with closing(store_conn) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+            unknown = (
+                "associated_message_type IS NULL"
+                if "associated_message_type" in columns
+                else "1"
+            )
+            while stats["examined"] < max_rows:
+                size = min(_REFRESH_BATCH_SIZE, max_rows - stats["examined"])
+                stored_rows = conn.execute(
+                    f"""
+                    SELECT rowid, text, timestamp, is_from_me, handle
+                    FROM messages
+                    WHERE {unknown} AND rowid > ?
+                    ORDER BY rowid LIMIT ?
+                    """,
+                    (stats["next_after_rowid"], size),
+                ).fetchall()
+                if stored_rows:
+                    self._refresh_batch(conn, stored_rows, stats, dry_run)
+                    stats["examined"] += len(stored_rows)
+                    stats["next_after_rowid"] = stored_rows[-1][0]
+                if len(stored_rows) < size:
+                    stats["complete"] = True
+                    break
+
+        logger.info(f"Associated message type refresh: {stats}")
+        return stats
+
+    def _refresh_batch(
+        self, conn: sqlite3.Connection, stored_rows: list, stats: dict, dry_run: bool
+    ) -> None:
+        """Verify one batch of stored rows against the source and fill types."""
+        placeholders = ",".join("?" * len(stored_rows))
+        query = f"""
+            SELECT m.ROWID, m.text, m.attributedBody, m.date, m.is_from_me,
+                   h.id AS handle,
+                   {{associated_message_type}} AS associated_message_type
+            FROM message m
+            LEFT JOIN handle h ON m.handle_id = h.ROWID
+            WHERE m.ROWID IN ({placeholders})
+        """
+        source = {
+            row["ROWID"]: row
+            for row in self._iter_source_rows(query, tuple(r[0] for r in stored_rows))
+        }
+
+        updates = []
+        for rowid, text, timestamp, is_from_me, handle in stored_rows:
+            row = source.get(rowid)
+            if row is None:
+                stats["source_missing"] += 1
+                continue
+            stored_key = message_key(timestamp, is_from_me)
+            source_key = message_key(
+                apple_timestamp_to_datetime(row["date"]), row["is_from_me"]
+            )
+            if (
+                stored_key is None
+                or stored_key != source_key
+                or handle != (row["handle"] or "")
+                or text != _message_text(row["text"], row["attributedBody"])
+            ):
+                stats["source_mismatch"] += 1
+                continue
+            value = _exact_int(row["associated_message_type"])
+            if value is None:
+                stats["source_type_unknown"] += 1
+                continue
+            updates.append((value, rowid, text, timestamp, is_from_me, handle))
+
+        if dry_run or not updates:
+            stats["updated"] += len(updates)
+            return
+        with conn:
+            written = conn.executemany(
+                """
+                UPDATE messages SET associated_message_type = ?
+                WHERE rowid = ? AND associated_message_type IS NULL
+                AND text IS ? AND timestamp = ? AND is_from_me = ? AND handle = ?
+                """,
+                updates,
+            ).rowcount
+        stats["updated"] += written
+        stats["changed_during_refresh"] += len(updates) - written
 
     def checkpoint(self) -> None:
         """Fold the write-ahead log back into the main database file.
@@ -551,9 +767,7 @@ class IMessageStore:
             List of IMessageRecord objects, most recent first
         """
         query = """
-            SELECT rowid, text, timestamp, is_from_me, handle,
-                   handle_normalized, service, person_entity_id
-            FROM messages
+            SELECT * FROM messages
             WHERE handle_normalized = ?
         """
         params = [phone]
@@ -569,19 +783,7 @@ class IMessageStore:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(query, params)
 
-            return [
-                IMessageRecord(
-                    rowid=row["rowid"],
-                    text=row["text"],
-                    timestamp=datetime.fromisoformat(row["timestamp"]),
-                    is_from_me=bool(row["is_from_me"]),
-                    handle=row["handle"],
-                    handle_normalized=row["handle_normalized"],
-                    service=row["service"],
-                    person_entity_id=row["person_entity_id"],
-                )
-                for row in cursor
-            ]
+            return [_row_to_record(row) for row in cursor]
 
     def get_messages_for_entity(
         self,
@@ -601,9 +803,7 @@ class IMessageStore:
             List of IMessageRecord objects, most recent first
         """
         query = """
-            SELECT rowid, text, timestamp, is_from_me, handle,
-                   handle_normalized, service, person_entity_id
-            FROM messages
+            SELECT * FROM messages
             WHERE person_entity_id = ?
         """
         params = [entity_id]
@@ -619,19 +819,7 @@ class IMessageStore:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(query, params)
 
-            return [
-                IMessageRecord(
-                    rowid=row["rowid"],
-                    text=row["text"],
-                    timestamp=datetime.fromisoformat(row["timestamp"]),
-                    is_from_me=bool(row["is_from_me"]),
-                    handle=row["handle"],
-                    handle_normalized=row["handle_normalized"],
-                    service=row["service"],
-                    person_entity_id=row["person_entity_id"],
-                )
-                for row in cursor
-            ]
+            return [_row_to_record(row) for row in cursor]
 
     def search_messages(
         self,
@@ -653,9 +841,7 @@ class IMessageStore:
             List of matching IMessageRecord objects
         """
         sql = """
-            SELECT rowid, text, timestamp, is_from_me, handle,
-                   handle_normalized, service, person_entity_id
-            FROM messages
+            SELECT * FROM messages
             WHERE text LIKE ?
         """
         params = [f"%{query}%"]
@@ -675,19 +861,7 @@ class IMessageStore:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(sql, params)
 
-            return [
-                IMessageRecord(
-                    rowid=row["rowid"],
-                    text=row["text"],
-                    timestamp=datetime.fromisoformat(row["timestamp"]),
-                    is_from_me=bool(row["is_from_me"]),
-                    handle=row["handle"],
-                    handle_normalized=row["handle_normalized"],
-                    service=row["service"],
-                    person_entity_id=row["person_entity_id"],
-                )
-                for row in cursor
-            ]
+            return [_row_to_record(row) for row in cursor]
 
     def query_messages(
         self,
@@ -718,9 +892,7 @@ class IMessageStore:
             List of IMessageRecord objects, ordered by timestamp DESC
         """
         sql = """
-            SELECT rowid, text, timestamp, is_from_me, handle,
-                   handle_normalized, service, person_entity_id
-            FROM messages
+            SELECT * FROM messages
             WHERE 1=1
         """
         params = []
@@ -759,19 +931,7 @@ class IMessageStore:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(sql, params)
 
-            return [
-                IMessageRecord(
-                    rowid=row["rowid"],
-                    text=row["text"],
-                    timestamp=datetime.fromisoformat(row["timestamp"]),
-                    is_from_me=bool(row["is_from_me"]),
-                    handle=row["handle"],
-                    handle_normalized=row["handle_normalized"],
-                    service=row["service"],
-                    person_entity_id=row["person_entity_id"],
-                )
-                for row in cursor
-            ]
+            return [_row_to_record(row) for row in cursor]
 
     def format_messages_for_context(
         self,
