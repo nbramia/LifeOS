@@ -35,6 +35,19 @@ The before/after SHA is logged in the agent's own log, and the export's `manifes
 
 The nightly run (cron `50 2 * * *`) exports, then sends the export to the Linux host with `rsync` and triggers the import there. When the host can't be reached, the export stays on the Mac and the run leaves `data/apple-delivery-pending`. A second cron entry, `20 * * * * .../scripts/apple_data_agent.sh --retry-delivery`, checks for that marker every hour: with no marker it exits at once and writes no log; with one it skips the export, re-sends the saved export, triggers the import, and clears the marker once the send succeeds. Only the nightly run alerts on a failed send; the hourly retries log to `logs/apple_agent_*_retry.log`. A lock (`data/apple-agent.lock`) keeps a retry from running alongside the nightly run.
 
+### Backfilling associated message types
+
+New exports carry `associated_message_type` by themselves. Rows exported without it stay unknown until `scripts/refresh_imessage_message_types.py` fills them from chat.db (rules in [data-and-sync.md](../specs/technical/data-and-sync.md#imessage-associated-message-type)). Nothing schedules it. Run it from the Apple Data Agent's checkout, under Full Disk Access through `LifeOS run`, while no export is running:
+
+1. Back up the store: `sqlite3 data/imessage.db ".backup 'data/imessage.pre-refresh.db'"`.
+2. Record a baseline, and repeat it after step 4. Every value must match: `sqlite3 data/imessage.db "SELECT COUNT(*), COUNT(person_entity_id), SUM(LENGTH(text)), (SELECT value FROM sync_state WHERE key = 'last_rowid') FROM messages"`.
+3. Preview: `python scripts/refresh_imessage_message_types.py`. In a dry run `updated` is the number of rows that would be filled. Opening the store adds the nullable column if it is missing; the dry run writes nothing else. A large `source_mismatch` or `source_missing` means chat.db was rebuilt or pruned since the export; those rows stay unknown.
+4. Fill: add `--execute`. While `complete` is false, run again with `--after-rowid` set to the printed `next_after_rowid`. After an error, repeat the same command.
+5. Check the result: `sqlite3 data/imessage.db "SELECT associated_message_type, COUNT(*) FROM messages GROUP BY 1"`. A second full pass from the start reports `updated: 0`.
+6. Send it to the server with the next nightly export, or run the agent script by hand. After the import, `GET /api/imessage/search` returns the integers for filled rows and `null` for the rest.
+
+The server and the Mac can be updated in either order: a server reading a store without the column returns `null`, and an exporter that does not know the column leaves it NULL.
+
 ### Photo thumbnails and on-demand originals
 
 **Thumbnails.** The photos export step (`scripts/apple_data_export.py`, which runs under Full Disk Access through `LifeOS.app`) copies one small thumbnail per exported face-linked asset into `data/apple-imports/photos_thumbnails/<FIRST_CHAR>/<ASSET_UUID>.jpeg`, preferring the library's `masters/` derivative (`_4_5005_c.jpeg`) and falling back to `_1_105_c.jpeg` then `_1_102_o.jpeg`. The files ride the existing `rsync` of `data/apple-imports/` (no `--delete`, so staged files are never removed), and the API serves them with no Photos library on the Linux host. Staging is incremental (a file with the same size and mtime is skipped) and best-effort: one unreadable file is counted, not fatal, and a staging failure never aborts the faces export. The photos entry in `manifest.json` reports `thumbnails: {copied, skipped, missing, failed}`. `apple_data_import.py` reads only named files and ignores the subdirectory.

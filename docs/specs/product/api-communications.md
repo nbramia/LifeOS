@@ -422,6 +422,16 @@ Search iMessage/SMS history.
 - `direction` (string): sent or received
 - `max_results` (int): Max results (1-200, default: 50)
 
+Each message has `text`, `timestamp`, `is_from_me`, `handle`,
+`handle_normalized`, `service`, `person_entity_id`, and
+`associated_message_type`.
+
+`associated_message_type` is the integer the Messages database stores for the
+message, unmodified: `0` for an ordinary message, nonzero for an associated
+action such as a reaction, whose `text` can quote another person's message.
+`null` means unknown. A client that needs words the sender wrote must treat
+`null` as unknown, not as `0`.
+
 ### GET /api/imessage/conversations
 
 Recent conversations summary.
@@ -432,7 +442,8 @@ Message database statistics.
 
 ### GET /api/imessage/person/{entity_id}
 
-Messages with a specific person.
+Messages with a specific person, in the same message shape as
+`/api/imessage/search`.
 
 ### GET /api/slack/status
 

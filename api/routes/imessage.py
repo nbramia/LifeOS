@@ -23,6 +23,9 @@ class MessageResponse(BaseModel):
     handle_normalized: Optional[str] = None
     service: str
     person_entity_id: Optional[str] = None
+    # Integer from the Messages database, unmodified: 0 is an ordinary message,
+    # nonzero an associated action such as a reaction. Null means unknown.
+    associated_message_type: Optional[int] = None
 
 
 class SearchResponse(BaseModel):
@@ -71,6 +74,7 @@ def _record_to_response(record: IMessageRecord) -> MessageResponse:
         handle_normalized=record.handle_normalized,
         service=record.service,
         person_entity_id=record.person_entity_id,
+        associated_message_type=record.associated_message_type,
     )
 
 
