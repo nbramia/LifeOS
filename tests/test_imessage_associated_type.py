@@ -267,6 +267,17 @@ class TestRefresh:
         assert types_of(store.storage_path)[2] is None
 
 
+    def test_execute_migrates_a_legacy_file_that_replaced_an_open_store(self, tmp_path):
+        source = make_source(tmp_path / "chat.db", {1: 0, 2: 2000})
+        legacy_path = make_legacy_store(tmp_path / "legacy.db", source)
+        store = IMessageStore(str(tmp_path / "imessage.db"))
+        store.SOURCE_DB_PATH = source
+        shutil.copy2(legacy_path, store.storage_path)
+        assert store.refresh_associated_message_types(dry_run=True)["updated"] == 2
+        assert store.refresh_associated_message_types()["updated"] == 2
+        assert types_of(store.storage_path) == {1: 0, 2: 2000}
+
+
 class TestRefreshCommand:
     def run(self, store, source, *extra):
         return refresh_cli.main(
@@ -286,6 +297,54 @@ class TestRefreshCommand:
         for output in (preview, done):
             assert "synthetic" not in output.out + output.err
             assert PHONE not in output.out + output.err
+
+    @pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+    @pytest.mark.parametrize("migrated", [False, True])
+    def test_preview_leaves_the_store_unchanged(self, tmp_path, capsys, journal_mode, migrated):
+        source = make_source(tmp_path / "chat.db", {1: 0, 2: 2000, 3: None})
+        path = make_legacy_store(tmp_path / "imessage # 1.db", source)
+        if migrated:
+            IMessageStore(str(path))
+            edit(path, "UPDATE messages SET associated_message_type = 0 WHERE rowid = 1")
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute(f"PRAGMA journal_mode={journal_mode}")
+
+        def snapshot():
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+                return {
+                    "schema": conn.execute("SELECT type, name, sql FROM sqlite_master").fetchall(),
+                    "journal_mode": conn.execute("PRAGMA journal_mode").fetchone(),
+                    "row_count": conn.execute("SELECT COUNT(*) FROM messages").fetchone(),
+                    "rows": conn.execute("SELECT * FROM messages ORDER BY rowid").fetchall(),
+                    "cursor": conn.execute("SELECT * FROM sync_state").fetchall(),
+                }
+
+        before, content = snapshot(), path.read_bytes()
+        assert before["journal_mode"] == (journal_mode,)
+        assert before["row_count"] == (3,)
+        assert ("associated_message_type" in str(before["schema"])) is migrated
+
+        args = ["--imessage-db", str(path), "--source-db", str(source)]
+        assert refresh_cli.main(args) == 0
+        assert path.read_bytes() == content
+        assert snapshot() == before
+        preview = json.loads(capsys.readouterr().out)
+        assert (preview["examined"], preview["updated"]) == ((2, 1) if migrated else (3, 2))
+
+        assert refresh_cli.main([*args, "--execute"]) == 0
+        done = json.loads(capsys.readouterr().out)
+        assert {**preview, "dry_run": False} == done
+        assert types_of(path) == {1: 0, 2: 2000, 3: None}
+
+    def test_preview_sees_rows_still_in_the_wal(self, tmp_path, capsys):
+        source = make_source(tmp_path / "chat.db", {1: 0, 2: 2000})
+        path = make_legacy_store(tmp_path / "imessage.db", source)
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            with writer:
+                writer.execute("DELETE FROM messages WHERE rowid = 1")
+            assert refresh_cli.main(["--imessage-db", str(path), "--source-db", str(source)]) == 0
+        assert json.loads(capsys.readouterr().out)["examined"] == 1
 
     def test_missing_databases_fail_without_creating_them(self, legacy, tmp_path, capsys):
         store, _source = legacy

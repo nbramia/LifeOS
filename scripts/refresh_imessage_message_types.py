@@ -8,6 +8,12 @@ when the source row at the same ROWID also has the same UTC second, direction,
 handle and text; every other row stays unknown. Nothing else in the store
 changes: not text, person links, row count or the export cursor.
 
+A dry run opens the store read-only and leaves its schema alone. --execute adds
+the nullable column first if the store does not have it.
+
+The default store is data/imessage.db in this script's own checkout. If the
+exporter runs from another checkout, pass that one's file as --imessage-db.
+
 One run examines at most --max-rows rows. Continue a longer backfill by passing
 the printed next_after_rowid as --after-rowid until complete is true. Rerunning
 is safe. Output is counts only.
@@ -50,7 +56,7 @@ def main(argv=None) -> int:
         return 1
 
     try:
-        store = IMessageStore(str(args.imessage_db))
+        store = IMessageStore(str(args.imessage_db), ensure_schema=False)
         if args.source_db:
             store.SOURCE_DB_PATH = args.source_db
         stats = store.refresh_associated_message_types(

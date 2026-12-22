@@ -247,15 +247,20 @@ class IMessageStore:
     # Source database path (macOS Messages)
     SOURCE_DB_PATH = Path.home() / "Library" / "Messages" / "chat.db"
 
-    def __init__(self, storage_path: str = "./data/imessage.db"):
+    def __init__(
+        self, storage_path: str = "./data/imessage.db", ensure_schema: bool = True
+    ):
         """
         Initialize the iMessage store.
 
         Args:
             storage_path: Path to local SQLite database for exports
+            ensure_schema: Create or migrate the database on open. False leaves
+                the file untouched, for callers that only preview changes.
         """
         self.storage_path = Path(storage_path)
-        self._ensure_schema()
+        if ensure_schema:
+            self._ensure_schema()
 
     def _ensure_schema(self) -> None:
         """Create the local database schema if it doesn't exist."""
@@ -543,6 +548,10 @@ class IMessageStore:
         NULL on an otherwise unchanged row, so a retry or a concurrent run is
         harmless. The export cursor is not read or written.
 
+        A dry run opens the store read-only and accepts one without the
+        associated_message_type column, where every row is unknown. Otherwise
+        the column is added first if it is missing.
+
         Returns:
             Counts, plus ``next_after_rowid`` to resume from and ``complete``,
             True when no unknown rows remain past it.
@@ -566,14 +575,28 @@ class IMessageStore:
             "complete": False,
         }
 
-        with closing(sqlite3.connect(self.storage_path)) as conn:
+        if dry_run:
+            store_conn = sqlite3.connect(
+                f"{self.storage_path.resolve().as_uri()}?mode=ro", uri=True
+            )
+        else:
+            self._ensure_schema()
+            store_conn = sqlite3.connect(self.storage_path)
+
+        with closing(store_conn) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+            unknown = (
+                "associated_message_type IS NULL"
+                if "associated_message_type" in columns
+                else "1"
+            )
             while stats["examined"] < max_rows:
                 size = min(_REFRESH_BATCH_SIZE, max_rows - stats["examined"])
                 stored_rows = conn.execute(
-                    """
+                    f"""
                     SELECT rowid, text, timestamp, is_from_me, handle
                     FROM messages
-                    WHERE associated_message_type IS NULL AND rowid > ?
+                    WHERE {unknown} AND rowid > ?
                     ORDER BY rowid LIMIT ?
                     """,
                     (stats["next_after_rowid"], size),
