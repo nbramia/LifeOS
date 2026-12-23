@@ -958,3 +958,88 @@ def test_snapshot_cache_returns_per_row_copies(tmp_path):
     row3 = next(r for r in s3 if r["session_id"] == wid)
     assert row3 is not row2
     assert row3["status"] != "mutated2"
+
+
+# ---------------------------------------------------------------------------
+# Rebuilding an expired snapshot parses only the transcripts that changed
+# ---------------------------------------------------------------------------
+
+
+def _count_parses(monkeypatch) -> list[str]:
+    parsed: list[str] = []
+    real_parse = cc.parse_session
+
+    def _spy(meta, *args, **kwargs):
+        parsed.append(meta.raw_session_id)
+        return real_parse(meta, *args, **kwargs)
+
+    monkeypatch.setattr(cc, "parse_session", _spy)
+    return parsed
+
+
+@pytest.mark.unit
+def test_expired_snapshot_reparses_only_changed_transcripts(tmp_path: Path, monkeypatch):
+    proj = tmp_path / "-home-syn-Code-A"
+    _write_jsonl(proj / "quiet.jsonl", [_user_event("quiet prompt"), _assistant_event(tool_uses=[
+        {"id": "tu_1", "name": "Agent", "input": {"prompt": "child task"}},
+    ])])
+    _write_jsonl(proj / "busy.jsonl", [_user_event("first prompt")])
+    cc.invalidate_cache()
+    parsed = _count_parses(monkeypatch)
+    now = time.time()
+
+    def _build(at: float):
+        rows, edges = cc.build_snapshot(tmp_path, cache_ttl=30, now=at, live_counts={})
+        return {r["session_id"]: r for r in rows}, edges
+
+    first, first_edges = _build(now)
+    assert sorted(parsed) == ["busy", "quiet"]
+
+    parsed.clear()
+    with (proj / "busy.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_user_event("second prompt")) + "\n")
+    second, second_edges = _build(now + 31)
+
+    assert parsed == ["busy"]
+    assert second["cc:busy"]["label"] == "second prompt"
+    assert second["cc:quiet"] == first["cc:quiet"]
+    assert second["cc:quiet:agent:tu_1"] == first["cc:quiet:agent:tu_1"]
+    assert second_edges == first_edges
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_error,pending,final", [
+    (True, False, "failed"), (False, True, "inactive"), (False, False, "completed"),
+])
+def test_unchanged_transcript_status_still_ages(tmp_path: Path, monkeypatch, is_error, pending, final):
+    lines = [_assistant_event(tool_uses=[{"id": "tu_1", "name": "Bash", "input": {}}])]
+    if not pending:
+        lines.append(_user_event(tool_results=[
+            {"tool_use_id": "tu_1", "content": "x", "is_error": is_error},
+        ]))
+    _write_jsonl(tmp_path / "-home-syn-Code-A" / "s1.jsonl", lines)
+    cc.invalidate_cache()
+    parsed = _count_parses(monkeypatch)
+    now = time.time()
+
+    statuses = [
+        cc.build_snapshot(tmp_path, cache_ttl=30, now=now + age, live_counts={})[0][0]["status"]
+        for age in (0, 3600, 2 * 86_400)
+    ]
+
+    assert statuses == ["running", "inactive", final]
+    assert parsed == ["s1"]
+
+
+@pytest.mark.unit
+def test_live_process_status_does_not_stick_to_an_unchanged_transcript(tmp_path: Path):
+    _write_jsonl(tmp_path / "-home-syn" / "s1.jsonl", [_user_event("hi")])
+    cc.invalidate_cache()
+    later = time.time() + 3600
+    cwd = cc.decode_project_key("-home-syn")
+
+    live, _ = cc.build_snapshot(tmp_path, cache_ttl=30, now=later, live_counts={cwd: 1})
+    gone, _ = cc.build_snapshot(tmp_path, cache_ttl=30, now=later, live_counts={})
+
+    assert (live[0]["status"], live[0]["status_inferred"]) == ("running", False)
+    assert (gone[0]["status"], gone[0]["status_inferred"]) == ("inactive", True)

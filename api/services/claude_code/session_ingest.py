@@ -29,9 +29,11 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
+
+from api.services.transcript_meta_cache import TranscriptMetaCache
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +162,11 @@ class SessionMeta:
     label: str = ""
     last_user_text: str = ""
     subagents: list[dict[str, Any]] = field(default_factory=list)
+    size: int = 0
+    # How the transcript ended: the content half of status inference, kept so
+    # status can be inferred again without another parse.
+    pending_tool: bool = False
+    last_event_was_error: bool = False
 
 
 def _projects_dir(override: str | None = None) -> Path:
@@ -232,6 +239,7 @@ def discover_sessions(
                 decoded_cwd=decoded_cwd,
                 jsonl_path=str(jsonl),
                 mtime=st.st_mtime,
+                size=st.st_size,
             ))
     metas.sort(key=lambda m: m.mtime, reverse=True)
     return metas[:limit]
@@ -574,6 +582,8 @@ def parse_session(
     meta.tool_call_count = tool_call_count
     meta.error_count = error_count
     meta.last_event_kind = last_kind
+    meta.pending_tool = last_assistant_had_pending_tool
+    meta.last_event_was_error = last_event_was_error
     meta.last_user_text = last_user_text
     meta.subagents = subagents
     # Process-detection promotion to `running` is now applied at the
@@ -855,6 +865,11 @@ class _CacheEntry:
 
 _snapshot_cache: dict[tuple[Any, ...], _CacheEntry] = {}
 _snapshot_cache_lock = threading.Lock()
+_build_lock = threading.Lock()
+
+# Outlives `_snapshot_cache`: an expired snapshot is rebuilt from these, so
+# only transcripts that changed are read again.
+_meta_cache: TranscriptMetaCache[SessionMeta] = TranscriptMetaCache()
 
 
 def _cache_key(
@@ -882,6 +897,25 @@ def _cache_key(
     )
 
 
+def _parse_meta(meta: SessionMeta, now: float) -> SessionMeta:
+    """`parse_session` metadata for one discovered file, reusing the last
+    parse while the file is unchanged. Status depends on the file's age as
+    well as its content, so it is inferred again on every call."""
+    cached = _meta_cache.get(meta.jsonl_path, meta.mtime, meta.size)
+    if cached is None:
+        parsed, _events = parse_session(meta, now=now)
+        _meta_cache.put(meta.jsonl_path, meta.mtime, meta.size, replace(parsed))
+        return parsed
+    fresh = replace(cached)
+    fresh.status, fresh.status_inferred = _infer_status(
+        mtime=fresh.mtime,
+        last_assistant_had_pending_tool=fresh.pending_tool,
+        last_event_was_error=fresh.last_event_was_error,
+        now=now,
+    )
+    return fresh
+
+
 def build_snapshot(
     projects_dir: str | Path | None = None,
     lookback_days: int = 7,
@@ -907,6 +941,23 @@ def build_snapshot(
     `None` (the default) scans local `claude` processes via
     `live_claude_cwd_counts()`.
     """
+    if cache_ttl <= 0:
+        return _build_snapshot(projects_dir, lookback_days, limit, cache_ttl, now, live_counts)
+    # Single-flight: a caller that arrives mid-build waits for that result
+    # rather than parsing the same transcripts alongside it, and an older
+    # build can never replace a newer one.
+    with _build_lock:
+        return _build_snapshot(projects_dir, lookback_days, limit, cache_ttl, now, live_counts)
+
+
+def _build_snapshot(
+    projects_dir: str | Path | None,
+    lookback_days: int,
+    limit: int,
+    cache_ttl: float,
+    now: float | None,
+    live_counts: dict[str, int] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     now_t = now if now is not None else time.time()
     key = _cache_key(projects_dir, lookback_days, live_counts)
     if cache_ttl > 0:
@@ -929,7 +980,10 @@ def build_snapshot(
     parsed_by_cwd: dict[str, list[SessionMeta]] = {}
     for meta in discover_sessions(projects_dir, lookback_days=lookback_days, limit=limit, now=now_t):
         try:
-            parsed_meta, _events = parse_session(meta, now=now_t)
+            if cache_ttl > 0:
+                parsed_meta = _parse_meta(meta, now_t)
+            else:
+                parsed_meta, _events = parse_session(meta, now=now_t)
         except Exception as exc:  # noqa: BLE001 — never break the snapshot on one bad file
             logger.warning("claude_code parse failed for %s: %s", meta.jsonl_path, exc)
             continue
@@ -978,6 +1032,7 @@ def build_snapshot(
 def invalidate_cache() -> None:
     with _snapshot_cache_lock:
         _snapshot_cache.clear()
+    _meta_cache.clear()
 
 
 def read_normalized_events(

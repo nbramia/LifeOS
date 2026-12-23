@@ -63,6 +63,8 @@ def _init_db() -> None:
 
 
 def _load() -> dict[str, str]:
+    """The in-process mirror, read from disk on first use. Callers hold
+    `_DB_LOCK`, so a first load can't publish rows older than a write."""
     global _cache
     if _cache is None:
         out: dict[str, str] = {}
@@ -80,7 +82,8 @@ def _load() -> dict[str, str]:
 
 def get_override(session_id: str) -> str | None:
     """Return the manual label for a session, or None if none is set."""
-    return _load().get(session_id)
+    with _DB_LOCK:
+        return _load().get(session_id)
 
 
 def set_override(session_id: str, label: str) -> str:
@@ -103,22 +106,23 @@ def set_override(session_id: str, label: str) -> str:
             (session_id, label, int(time.time())),
         )
         conn.commit()
-    _load()[session_id] = label
+        _load()[session_id] = label
     return label
 
 
 def clear_override(session_id: str) -> None:
     """Drop the manual label for a session (revert to auto-naming)."""
-    try:
-        with _DB_LOCK, connect_closing(_resolve_db_path()) as conn:
-            conn.execute(
-                "DELETE FROM agent_viz_label_override WHERE session_id = ?",
-                (session_id,),
-            )
-            conn.commit()
-    except sqlite3.Error as exc:
-        logger.warning("label override delete failed for %s: %s", session_id, exc)
-    _load().pop(session_id, None)
+    with _DB_LOCK:
+        try:
+            with connect_closing(_resolve_db_path()) as conn:
+                conn.execute(
+                    "DELETE FROM agent_viz_label_override WHERE session_id = ?",
+                    (session_id,),
+                )
+                conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning("label override delete failed for %s: %s", session_id, exc)
+        _load().pop(session_id, None)
 
 
 def reset_cache() -> None:

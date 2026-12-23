@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -126,6 +127,8 @@ PROPOSAL_DECLINED = "declined"
 # separator can't occur in an id, so `instr()` on the framed token is an exact
 # membership test and the whole check fits in one conditional UPDATE.
 _EVENT_SEP = "\x1f"
+
+_SCHEMA_LOCK = threading.Lock()
 
 
 @dataclass
@@ -757,7 +760,10 @@ class SessionStore:
         self.db_path = Path(db_path)
         self._status_projector = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        # Migrations probe for a column before adding it, so two threads
+        # opening the store at once must not interleave.
+        with _SCHEMA_LOCK:
+            self._init_schema()
         # ``processed=2`` is an in-flight marker, not a durable owner id.
         # Keep ownership in memory so a live claim in this process is never
         # recovered by its own cleanup pass. Rows that predate this store

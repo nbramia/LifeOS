@@ -55,6 +55,7 @@ class SummaryResult:
 # entry cached from a *raising* summarizer — those never reach disk and
 # are only trusted for a bounded TTL, never "forever".
 _cache: dict[str, tuple[float, float, SummaryResult, bool]] = {}
+_cache_lock = threading.Lock()
 _CACHE_MAX = 500
 
 # Non-terminal sessions move `last_activity_at` on every tool call. Without
@@ -490,9 +491,10 @@ def _cache_put(session_id: str, last_activity_at: float, result: SummaryResult,
     grace window (`_LIVE_REFRESH_GRACE_SECONDS`) and the error-fallback TTL
     (`_FAILURE_FALLBACK_TTL_SECONDS`).
     """
-    if session_id not in _cache and len(_cache) >= _CACHE_MAX:
-        _cache.pop(next(iter(_cache)))
-    _cache[session_id] = (last_activity_at, time.time(), result, is_error_fallback)
+    with _cache_lock:
+        if session_id not in _cache and len(_cache) >= _CACHE_MAX:
+            _cache.pop(next(iter(_cache)))
+        _cache[session_id] = (last_activity_at, time.time(), result, is_error_fallback)
 
 
 def _cache_if_terminal(session_id: str, last_activity_at: float, status: str,
