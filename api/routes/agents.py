@@ -881,7 +881,7 @@ def _model_label_for_routing(routing: str | None, hermes_model: str | None = Non
 @router.get("/snapshot")
 async def get_snapshot() -> dict[str, Any]:
     """Full current snapshot of agent sessions + spawn edges."""
-    return _build_snapshot()
+    return await run_in_threadpool(_build_snapshot)
 
 
 @router.get("/sessions/{session_id}/events")
@@ -899,7 +899,7 @@ async def get_session_events(
         if not _claude_code_enabled():
             raise HTTPException(status_code=404, detail="claude_code viz disabled")
         try:
-            events = _read_cli_transcript_events(session_id)
+            events = await run_in_threadpool(_read_cli_transcript_events, session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         tail = events[-limit:] if len(events) > limit else events
@@ -909,7 +909,7 @@ async def get_session_events(
         if not _codex_enabled():
             raise HTTPException(status_code=404, detail="codex viz disabled")
         try:
-            events = _read_cli_transcript_events(session_id)
+            events = await run_in_threadpool(_read_cli_transcript_events, session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         tail = events[-limit:] if len(events) > limit else events
@@ -917,7 +917,7 @@ async def get_session_events(
 
     transcript_store = _get_transcript_store()
     try:
-        events = transcript_store.read(session_id)
+        events = await run_in_threadpool(transcript_store.read, session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     tail = events[-limit:] if len(events) > limit else events
@@ -944,12 +944,12 @@ async def get_session_summary(session_id: str) -> dict[str, Any]:
         if not _claude_code_enabled():
             raise HTTPException(status_code=404, detail="claude_code viz disabled")
         try:
-            events = _read_cli_transcript_events(session_id)
+            events = await run_in_threadpool(_read_cli_transcript_events, session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         # Find this CC session in the cached snapshot to pull label + activity.
-        cc_sessions, _ = _claude_code_snapshot()
+        cc_sessions, _ = await run_in_threadpool(_claude_code_snapshot)
         match = next((s for s in cc_sessions if s.get("session_id") == session_id), None)
         if match is None:
             # Not a local transcript — check every mirrored host too, so a
@@ -957,7 +957,9 @@ async def get_session_summary(session_id: str) -> dict[str, Any]:
             # instead of falling back to the bare session_id below.
             try:
                 from api.services import agent_transcript_mirror
-                mirrored_cc, _mirrored_cx, _mirrored_edges = agent_transcript_mirror.mirrored_snapshot()
+                mirrored_cc, _mirrored_cx, _mirrored_edges = await run_in_threadpool(
+                    agent_transcript_mirror.mirrored_snapshot
+                )
                 match = next((s for s in mirrored_cc if s.get("session_id") == session_id), None)
             except Exception as exc:  # noqa: BLE001 — summary still works with defaults
                 logger.warning("mirrored snapshot lookup failed for %s: %s", session_id, exc)
@@ -969,16 +971,18 @@ async def get_session_summary(session_id: str) -> dict[str, Any]:
         if not _codex_enabled():
             raise HTTPException(status_code=404, detail="codex viz disabled")
         try:
-            events = _read_cli_transcript_events(session_id)
+            events = await run_in_threadpool(_read_cli_transcript_events, session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        cx_sessions, _ = _codex_snapshot()
+        cx_sessions, _ = await run_in_threadpool(_codex_snapshot)
         match = next((s for s in cx_sessions if s.get("session_id") == session_id), None)
         if match is None:
             try:
                 from api.services import agent_transcript_mirror
-                _mirrored_cc, mirrored_cx, _mirrored_edges = agent_transcript_mirror.mirrored_snapshot()
+                _mirrored_cc, mirrored_cx, _mirrored_edges = await run_in_threadpool(
+                    agent_transcript_mirror.mirrored_snapshot
+                )
                 match = next((s for s in mirrored_cx if s.get("session_id") == session_id), None)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("mirrored snapshot lookup failed for %s: %s", session_id, exc)
@@ -993,7 +997,7 @@ async def get_session_summary(session_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="session not found")
         transcript_store = _get_transcript_store()
         try:
-            events = transcript_store.read(session_id)
+            events = await run_in_threadpool(transcript_store.read, session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         label = _label_for_session(s, events)
@@ -1053,7 +1057,7 @@ async def stream_snapshots() -> StreamingResponse:
         yield ": ok\n\n"
         while True:
             try:
-                snap = _build_snapshot()
+                snap = await run_in_threadpool(_build_snapshot)
                 yield f"event: snapshot\ndata: {json.dumps(snap)}\n\n"
             except Exception as exc:  # noqa: BLE001 — keep the stream alive on errors
                 logger.warning("snapshot stream tick failed: %s", exc)
@@ -2542,7 +2546,7 @@ async def get_thread(
     if session is None:
         raise HTTPException(status_code=404, detail="thread not found")
     try:
-        events = transcript_store.read(session_id)
+        events = await run_in_threadpool(transcript_store.read, session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     tail = events[-limit:] if len(events) > limit else events
@@ -4554,7 +4558,7 @@ async def _stream_claude_code_session(session_id: str, backfill: int):
     """Per-session SSE generator for Claude Code (cc:-prefixed) sessions."""
     yield ": ok\n\n"
     try:
-        events = _read_cli_transcript_events(session_id)
+        events = await run_in_threadpool(_read_cli_transcript_events, session_id)
     except Exception as exc:  # noqa: BLE001
         yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
         return
@@ -4571,7 +4575,7 @@ async def _stream_claude_code_session(session_id: str, backfill: int):
     while True:
         await asyncio.sleep(1.0)
         try:
-            events = _read_cli_transcript_events(session_id)
+            events = await run_in_threadpool(_read_cli_transcript_events, session_id)
         except Exception:
             events = []
         if len(events) > line_count:
@@ -4599,7 +4603,7 @@ async def _stream_codex_session(session_id: str, backfill: int):
     """
     yield ": ok\n\n"
     try:
-        events = _read_cli_transcript_events(session_id)
+        events = await run_in_threadpool(_read_cli_transcript_events, session_id)
     except Exception as exc:  # noqa: BLE001
         yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
         return
@@ -4614,7 +4618,7 @@ async def _stream_codex_session(session_id: str, backfill: int):
     while True:
         await asyncio.sleep(1.0)
         try:
-            events = _read_cli_transcript_events(session_id)
+            events = await run_in_threadpool(_read_cli_transcript_events, session_id)
         except Exception:
             events = []
         if len(events) > line_count:
@@ -4686,7 +4690,7 @@ async def stream_session_transcript(
     async def generate():
         yield ": ok\n\n"
         try:
-            events = transcript_store.read(session_id)
+            events = await run_in_threadpool(transcript_store.read, session_id)
         except Exception as exc:  # noqa: BLE001
             yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
             return
@@ -4700,7 +4704,7 @@ async def stream_session_transcript(
         while True:
             await asyncio.sleep(1.0)
             try:
-                events = transcript_store.read(session_id)
+                events = await run_in_threadpool(transcript_store.read, session_id)
             except Exception:
                 events = []
             if len(events) > line_count:

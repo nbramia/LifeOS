@@ -6,6 +6,9 @@ between user actions, summarizes any session that doesn't have a cached
 short_label yet, and yields when the agent worker is actively using Gemma —
 so a node label is usually ready by the time the operator looks.
 
+Building the snapshot and reading transcripts take seconds of CPU, so both run
+in a worker thread and never on the API's event loop.
+
 Disabled by default in tests; enabled via LIFEOS_AGENT_VIZ_PREFETCH_ENABLED.
 """
 from __future__ import annotations
@@ -128,19 +131,19 @@ async def _summarize_one(session: dict[str, Any]) -> bool:
                 # each registered host's mirrored copy the same way
                 # /events does.
                 from api.routes.agents import _read_cli_transcript_events
-                events = _read_cli_transcript_events(sid)
+                events = await asyncio.to_thread(_read_cli_transcript_events, sid)
             else:
                 events = []
         elif sid.startswith("cx:"):
             from api.routes.agents import _codex_enabled
             if _codex_enabled():
                 from api.routes.agents import _read_cli_transcript_events
-                events = _read_cli_transcript_events(sid)
+                events = await asyncio.to_thread(_read_cli_transcript_events, sid)
             else:
                 events = []
         else:
             from api.services.agent_worker.transcript_store import TranscriptStore
-            events = TranscriptStore().read(sid)
+            events = await asyncio.to_thread(TranscriptStore().read, sid)
     except Exception as exc:  # noqa: BLE001
         logger.debug("prefetch event load failed for %s: %s", sid, exc)
         return False
@@ -170,7 +173,7 @@ async def _prefetch_loop() -> None:
     while True:
         tick += 1
         try:
-            if _agent_worker_busy():
+            if await asyncio.to_thread(_agent_worker_busy):
                 consecutive_busy += 1
                 # Log a heartbeat occasionally so the operator can see why
                 # the queue isn't draining when the worker is running hot.
@@ -183,7 +186,7 @@ async def _prefetch_loop() -> None:
                 continue
             consecutive_busy = 0
 
-            for session in _candidate_sessions():
+            for session in await asyncio.to_thread(_candidate_sessions):
                 sid = session["session_id"]
                 cd = cooldown.get(sid, 0)
                 if cd > tick:

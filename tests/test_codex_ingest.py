@@ -470,3 +470,40 @@ def test_snapshot_cache_returns_per_row_copies(tmp_path):
     row3 = next(r for r in s3 if r["session_id"] == wid)
     assert row3 is not row2
     assert row3["status"] != "mutated2"
+
+
+@pytest.mark.unit
+def test_expired_snapshot_reparses_only_changed_rollouts(tmp_path, monkeypatch):
+    root = tmp_path / "sessions"
+    _write_rollout(root, "quiet", [_session_meta(cwd="/quiet"), _turn_context(), _token_count()])
+    busy = _write_rollout(root, "busy", [_session_meta(cwd="/busy")])
+    cx.invalidate_cache()
+    parsed: list[str] = []
+    real_parse = cx.parse_session
+
+    def _spy(meta, *args, **kwargs):
+        parsed.append(meta.raw_session_id)
+        return real_parse(meta, *args, **kwargs)
+
+    monkeypatch.setattr(cx, "parse_session", _spy)
+    now = time.time()
+
+    def _build(at: float):
+        rows, _ = cx.build_snapshot(root, cache_ttl=30, now=at, live_counts={})
+        return {r["session_id"]: r for r in rows}
+
+    first = _build(now)
+    assert sorted(parsed) == ["busy", "quiet"]
+
+    parsed.clear()
+    with busy.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_agent_event_msg(text="more")) + "\n")
+    second = _build(now + 31)
+    assert parsed == ["busy"]
+    assert second["cx:busy"]["last_event_kind"] == "assistant_message"
+    assert second["cx:quiet"] == first["cx:quiet"]
+
+    parsed.clear()
+    aged = _build(now + 2 * 86_400)
+    assert aged["cx:quiet"]["status"] == "completed"
+    assert parsed == []

@@ -29,9 +29,11 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
+
+from api.services.transcript_meta_cache import TranscriptMetaCache
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +172,11 @@ class SessionMeta:
     label: str = ""
     last_user_text: str = ""
     first_user_text: str = ""
+    size: int = 0
+    # How the transcript ended: the content half of status inference, kept so
+    # status can be inferred again without another parse.
+    pending_tool: bool = False
+    last_event_was_error: bool = False
 
 
 def _sessions_dir(override: str | None = None) -> Path:
@@ -230,6 +237,7 @@ def discover_sessions(
             raw_session_id=raw_id,
             jsonl_path=str(jsonl),
             mtime=st.st_mtime,
+            size=st.st_size,
         ))
     metas.sort(key=lambda m: m.mtime, reverse=True)
     return metas[:limit]
@@ -541,6 +549,8 @@ def parse_session(
     meta.tool_call_count = tool_call_count
     meta.error_count = error_count
     meta.last_event_kind = last_kind
+    meta.pending_tool = pending_tool
+    meta.last_event_was_error = last_event_was_error
     if last_token_usage:
         meta.total_input_tokens = int(last_token_usage.get("input_tokens", 0) or 0)
         meta.total_cached_input_tokens = int(last_token_usage.get("cached_input_tokens", 0) or 0)
@@ -736,6 +746,10 @@ class _CacheEntry:
 _snapshot_cache: dict[tuple[Any, ...], _CacheEntry] = {}
 _snapshot_cache_lock = threading.Lock()
 
+# Outlives `_snapshot_cache`: an expired snapshot is rebuilt from these, so
+# only transcripts that changed are read again.
+_meta_cache: TranscriptMetaCache[SessionMeta] = TranscriptMetaCache()
+
 
 def _cache_key(
     sessions_dir: str | Path | None,
@@ -758,6 +772,25 @@ def _cache_key(
         int(lookback_days),
         lc_key,
     )
+
+
+def _parse_meta(meta: SessionMeta, now: float) -> SessionMeta:
+    """`parse_session` metadata for one discovered file, reusing the last
+    parse while the file is unchanged. Status depends on the file's age as
+    well as its content, so it is inferred again on every call."""
+    cached = _meta_cache.get(meta.jsonl_path, meta.mtime, meta.size)
+    if cached is None:
+        parsed, _events = parse_session(meta, now=now)
+        _meta_cache.put(meta.jsonl_path, meta.mtime, meta.size, replace(parsed))
+        return parsed
+    fresh = replace(cached)
+    fresh.status, fresh.status_inferred = _infer_status(
+        mtime=fresh.mtime,
+        pending_tool=fresh.pending_tool,
+        last_event_was_error=fresh.last_event_was_error,
+        now=now,
+    )
+    return fresh
 
 
 def build_snapshot(
@@ -794,7 +827,10 @@ def build_snapshot(
     parsed_by_cwd: dict[str, list[SessionMeta]] = {}
     for meta in discover_sessions(sessions_dir, lookback_days=lookback_days, limit=limit, now=now_t):
         try:
-            parsed_meta, _events = parse_session(meta, now=now_t)
+            if cache_ttl > 0:
+                parsed_meta = _parse_meta(meta, now_t)
+            else:
+                parsed_meta, _events = parse_session(meta, now=now_t)
         except Exception as exc:  # noqa: BLE001
             logger.warning("codex parse failed for %s: %s", meta.jsonl_path, exc)
             continue
@@ -835,6 +871,7 @@ def build_snapshot(
 def invalidate_cache() -> None:
     with _snapshot_cache_lock:
         _snapshot_cache.clear()
+    _meta_cache.clear()
 
 
 def read_normalized_events(
