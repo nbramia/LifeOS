@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from api.routes import agents as agents_route
-from api.services import agent_viz_summary, agent_viz_summary_prefetch as prefetch
+from api.services import agent_transcript_mirror, agent_viz_summary
+from api.services import agent_viz_summary_prefetch as prefetch
+from api.services.claude_code import session_ingest as cc
+from api.services.codex import session_ingest as cx
 from api.services.transcript_meta_cache import TranscriptMetaCache
 
 pytestmark = pytest.mark.unit
@@ -67,8 +72,19 @@ async def test_snapshot_stream(ran_on):
 async def test_events_and_summary_routes(ran_on, sid):
     await agents_route.get_session_events(sid, limit=10)
     _assert_off_loop(ran_on, "events")
+    ran_on.clear()
     await agents_route.get_session_summary(sid)
     _assert_off_loop(ran_on, "events", f"{sid[:2]}_snapshot")
+
+
+@pytest.mark.parametrize("sid", ["cc:remote", "cx:remote"])
+async def test_summary_route_mirrored_lookup(ran_on, monkeypatch, sid):
+    monkeypatch.setattr(
+        agent_transcript_mirror, "mirrored_snapshot",
+        lambda: ran_on.append(("mirrored", threading.get_ident())) or ([], [], []),
+    )
+    await agents_route.get_session_summary(sid)
+    _assert_off_loop(ran_on, "events", f"{sid[:2]}_snapshot", "mirrored")
 
 
 @pytest.mark.parametrize("stream", ["_stream_claude_code_session", "_stream_codex_session"])
@@ -111,3 +127,20 @@ def test_meta_cache_misses_on_changed_file_and_evicts_oldest():
     cache.put("c", 1.0, 10, "c")
     assert cache.get("b", 1.0, 10) is None
     assert cache.get("a", 1.0, 10) == "a"
+
+
+@pytest.mark.parametrize("engine", [cc, cx])
+def test_concurrent_cold_builds_scan_once(engine, tmp_path, monkeypatch):
+    engine.invalidate_cache()
+    scans: list[int] = []
+
+    def _slow_discover(*_args, **_kwargs):
+        scans.append(1)
+        time.sleep(0.2)
+        return []
+
+    monkeypatch.setattr(engine, "discover_sessions", _slow_discover)
+    with ThreadPoolExecutor(4) as pool:
+        for build in [pool.submit(engine.build_snapshot, tmp_path, live_counts={}) for _ in range(4)]:
+            build.result()
+    assert len(scans) == 1

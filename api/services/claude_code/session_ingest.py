@@ -865,6 +865,7 @@ class _CacheEntry:
 
 _snapshot_cache: dict[tuple[Any, ...], _CacheEntry] = {}
 _snapshot_cache_lock = threading.Lock()
+_build_lock = threading.Lock()
 
 # Outlives `_snapshot_cache`: an expired snapshot is rebuilt from these, so
 # only transcripts that changed are read again.
@@ -940,6 +941,23 @@ def build_snapshot(
     `None` (the default) scans local `claude` processes via
     `live_claude_cwd_counts()`.
     """
+    if cache_ttl <= 0:
+        return _build_snapshot(projects_dir, lookback_days, limit, cache_ttl, now, live_counts)
+    # Single-flight: a caller that arrives mid-build waits for that result
+    # rather than parsing the same transcripts alongside it, and an older
+    # build can never replace a newer one.
+    with _build_lock:
+        return _build_snapshot(projects_dir, lookback_days, limit, cache_ttl, now, live_counts)
+
+
+def _build_snapshot(
+    projects_dir: str | Path | None,
+    lookback_days: int,
+    limit: int,
+    cache_ttl: float,
+    now: float | None,
+    live_counts: dict[str, int] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     now_t = now if now is not None else time.time()
     key = _cache_key(projects_dir, lookback_days, live_counts)
     if cache_ttl > 0:

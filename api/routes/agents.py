@@ -55,6 +55,7 @@ _remote_kill_runner = None
 # re-deriving on every snapshot tick. Capped to bound memory if the process
 # accumulates a lot of session IDs over a long uptime.
 _label_cache: dict[str, str] = {}
+_label_cache_lock = threading.Lock()
 _LABEL_CACHE_MAX = 500
 
 # Transcript tail size used for snapshot summary fields. Capping keeps SSE
@@ -172,10 +173,11 @@ def _label_for_session(s: Session, events: list[dict[str, Any]]) -> str:
         label = label[:57] + "…"
 
     if found:
-        if len(_label_cache) >= _LABEL_CACHE_MAX:
-            # Drop one arbitrary entry to keep the cache bounded.
-            _label_cache.pop(next(iter(_label_cache)))
-        _label_cache[s.session_id] = label
+        with _label_cache_lock:
+            if len(_label_cache) >= _LABEL_CACHE_MAX:
+                # Drop one arbitrary entry to keep the cache bounded.
+                _label_cache.pop(next(iter(_label_cache)))
+            _label_cache[s.session_id] = label
     return label
 
 
